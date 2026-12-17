@@ -2,6 +2,9 @@
 #include "builtins.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 
@@ -11,7 +14,27 @@
 namespace zap {
 namespace {
 
-int doCd(std::vector<std::string> const& argv, std::ostream& out) {
+// OSC 7: tell the terminal (Berth) which folder we are in, like nu does
+void reportFolder(std::ostream& out, bool color) {
+    if (!color) return;  // only into a real terminal, never into pipes or files
+    char host[256] = "";
+    DWORD n = sizeof host;
+    GetComputerNameExA(ComputerNameDnsHostname, host, &n);
+    std::string url = "file://" + std::string(host) + "/";
+    for (char c : currentDir()) {
+        unsigned char u = (unsigned char)c;
+        if (c == '\\') url += '/';
+        else if (isalnum(u) || strchr("/-._~!$&'()*+,;=:@", c)) url += c;
+        else {
+            char b[8];
+            snprintf(b, sizeof b, "%%%02X", u);
+            url += b;
+        }
+    }
+    out << "\x1b]7;" << url << "\x1b\\";
+}
+
+int doCd(std::vector<std::string> const& argv, std::ostream& out, bool color) {
     static std::string prev;
     std::string target;
     if (argv.size() <= 1) target = homeDir();
@@ -27,10 +50,11 @@ int doCd(std::vector<std::string> const& argv, std::ostream& out) {
     }
     prev = old;
     zodb::record(currentDir());
+    reportFolder(out, color);
     return 0;
 }
 
-int doZ(std::vector<std::string> const& argv, std::ostream& out) {
+int doZ(std::vector<std::string> const& argv, std::ostream& out, bool color) {
     if (argv.size() <= 1) {
         auto entries = zodb::top(10);
         if (entries.empty()) out << "z: no directory history yet\n";
@@ -53,6 +77,7 @@ int doZ(std::vector<std::string> const& argv, std::ostream& out) {
         return 1;
     }
     zodb::record(dest);
+    reportFolder(out, color);
     return 0;
 }
 
@@ -128,8 +153,8 @@ struct BuiltinDef {
 };
 
 BuiltinDef const kBuiltins[] = {
-    {"cd", [](auto const& a, std::ostream& o, bool) { return doCd(a, o); }},
-    {"z", [](auto const& a, std::ostream& o, bool) { return doZ(a, o); }},
+    {"cd", [](auto const& a, std::ostream& o, bool c) { return doCd(a, o, c); }},
+    {"z", [](auto const& a, std::ostream& o, bool c) { return doZ(a, o, c); }},
     {"ls", [](auto const& a, std::ostream& o, bool c) { return doLs(a, o, c); }},
     {"echo", [](auto const& a, std::ostream& o, bool) {
          for (size_t i = 1; i < a.size(); ++i) o << (i > 1 ? " " : "") << a[i];
