@@ -14,6 +14,7 @@ A tiny custom Windows shell written in C++. **Starts in ~30 ms** (Windows PowerS
 - **`z <query>`** — frecency directory jumping (frequency × recency decay), learns as you `cd`
 - **Syntax highlighting as you type** — builtins green, known commands cyan, unknown commands red, strings brown, operators magenta
 - **`%VAR%` expansion** — cmd.exe-style environment variables
+- **OSC 7 folder reports** — after every `cd`/`z`, so terminals like [Berth](https://github.com/DavySc/Berth) can track your cwd for tab titles and "open new tab in current folder" (suppressed when output is piped or redirected)
 
 ### Builtins
 
