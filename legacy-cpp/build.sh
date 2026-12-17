@@ -14,8 +14,8 @@ fi
 echo "compiler: $GXX"
 
 "$GXX" -std=c++20 -O2 -Wall -static -DREPLXX_STATIC \
-    -Ivendor/replxx/include \
+    -I../vendor/replxx/include \
     -o zap.exe \
-    src/*.cpp vendor/replxx/src/*.cxx vendor/replxx/src/*.cpp
+    src/*.cpp ../vendor/replxx/src/*.cxx ../vendor/replxx/src/*.cpp
 
 echo "built zap.exe"

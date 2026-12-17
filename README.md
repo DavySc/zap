@@ -1,12 +1,10 @@
 # zap
 
-A tiny custom Windows shell written in C++. **Starts in ~30 ms** (Windows PowerShell 5.1 takes ~380 ms) — with only the features I actually use.
-
-![demo placeholder](https://img.shields.io/badge/startup-~30ms-brightgreen)
+A tiny custom Windows shell written in **Zig**. **Starts in ~14 ms** (Windows PowerShell 5.1 takes ~380 ms) — with only the features I actually use.
 
 ## Features
 
-- **Instant startup** — single static `.exe`, ~3.6 MB
+- **Instant startup** — single `.exe`, ~1.4 MB
 - **Colored prompt** — shortened dir + git branch, read directly from `.git/HEAD` (no `git.exe` ever spawns)
 - **Tab completion** — command names for the first word, file paths for the rest
 - **Persistent history** with **Ctrl-R** incremental search (`%LOCALAPPDATA%\zap\history.txt`)
@@ -22,13 +20,13 @@ A tiny custom Windows shell written in C++. **Starts in ~30 ms** (Windows PowerS
 
 ## Build
 
-Requires a mingw-w64 `g++`:
+Requires [Zig](https://ziglang.org) (0.17.x):
 
 ```sh
-winget install BrechtSanders.WinLibs.POSIX.UCRT   # or any other mingw-w64
+winget install zig.zig
 git clone https://github.com/DavySc/zap
 cd zap
-bash build.sh        # -> zap.exe
+zig build -Doptimize=ReleaseFast   # -> zig-out/bin/zap.exe
 ```
 
 The [replxx](https://github.com/AmokHuginnsson/replxx) line-editing library is vendored in `vendor/replxx` (BSD license) — no other dependencies.
@@ -58,10 +56,15 @@ Add a profile to `settings.json`:
 
 ## Design notes
 
-- ~1,100 lines of C++20 across seven small files in `src/` — replxx handles line editing, everything else is hand-rolled: quote-aware tokenizer, `CreateProcessW` pipe chaining, PATH resolution cache, frecency scorer.
+- Zig across seven small modules in `src/` — replxx handles line editing (via hand-written C bindings), everything else is hand-rolled: quote-aware tokenizer, `CreateProcessW` pipe chaining, PATH resolution cache, frecency scorer, UTF-8↔UTF-16 conversion.
 - The prompt never spawns a process: the git branch comes from a file read of `.git/HEAD`, cached per directory.
 - Out of scope by design: `&&` chaining, scripting constructs, aliases. Everything unknown is an external command.
+- Numbers vs the original C++ implementation (measured Dec 2026): startup 14 ms vs 31 ms, binary 1.4 MB vs 3.7 MB.
+
+## Legacy
+
+The original C++ implementation (mingw-w64 build, `legacy-cpp/build.sh`) is kept in [`legacy-cpp/`](legacy-cpp/) for reference; it reads and writes the same config files.
 
 ## License
 
-MIT for the code in `src/` (see [LICENSE](LICENSE)). The vendored [replxx](https://github.com/AmokHuginnsson/replxx) keeps its own BSD license in `vendor/replxx/LICENSE.md`.
+MIT for the code in this repository (see [LICENSE](LICENSE)). The vendored [replxx](https://github.com/AmokHuginnsson/replxx) keeps its own BSD license in `vendor/replxx/LICENSE.md`.

@@ -1,3 +1,5 @@
-zap.exe
+zig-out/
+.zig-cache/
 *.obj
 *.o
+zap.exe
