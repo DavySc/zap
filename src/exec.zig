@@ -218,7 +218,8 @@ pub fn resolveCommand(name: []const u8) []const u8 {
     if (std.mem.indexOfAny(u8, name, "/\\") != null or
         (name.len > 2 and name[1] == ':'))
     {
-        if (win.fileExists(name, a)) found = name;
+        // explicit path: a runnable extension first, then the bare file
+        if (hasExeExt(name) and win.fileExists(name, a)) found = name;
         if (found.len == 0 and !hasExeExt(name)) {
             for (kExts) |e| {
                 const withExt = common.concat(&.{ name, e });
@@ -228,23 +229,32 @@ pub fn resolveCommand(name: []const u8) []const u8 {
                 }
             }
         }
+        if (found.len == 0 and win.fileExists(name, a)) found = name;
     } else {
+        // per directory, runnable extensions come first (cmd.exe PATHEXT
+        // semantics): VS Code's folder holds both `code` (an sh script) and
+        // `code.cmd`, and the script must not shadow the runnable one
         for (pathDirs()) |dir| {
             const base = common.concat(&.{ dir, name });
-            if (win.fileExists(base, a)) {
-                found = base;
-                break;
-            }
-            var done = false;
             for (kExts) |e| {
                 const withExt = common.concat(&.{ base, e });
                 if (win.fileExists(withExt, a)) {
                     found = withExt;
-                    done = true;
                     break;
                 }
             }
-            if (done) break;
+            if (found.len != 0) break;
+        }
+        // last resort: extensionless files (sh scripts etc.) — spawn routes
+        // these through cmd
+        if (found.len == 0) {
+            for (pathDirs()) |dir| {
+                const base = common.concat(&.{ dir, name });
+                if (win.fileExists(base, a)) {
+                    found = base;
+                    break;
+                }
+            }
         }
     }
     resolveCache.append(.{ .name = a.dupe(u8, name) catch unreachable, .path = found });

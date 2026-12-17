@@ -302,14 +302,18 @@ fn buildCmdline(exe: []const u8, argv: []const []const u8, alloc: std.mem.Alloca
     var out = List(u8){};
     const lower = std.ascii.lowerString(try alloc.alloc(u8, exe.len), exe);
     defer alloc.free(lower);
+    // batches and any extensionless script (sh etc.) need cmd.exe to run
     const isBatch = std.mem.endsWith(u8, lower, ".bat") or std.mem.endsWith(u8, lower, ".cmd");
-    if (isBatch) out.appendSlice("cmd.exe /c \"");
+    const noRunnableExt = !isBatch and !std.mem.endsWith(u8, lower, ".exe") and
+        !std.mem.endsWith(u8, lower, ".com");
+    const viaCmd = isBatch or noRunnableExt;
+    if (viaCmd) out.appendSlice("cmd.exe /c \"");
     out.appendSlice(quoteArg(exe, alloc));
     for (argv[1..]) |arg| {
         out.append(' ');
         out.appendSlice(quoteArg(arg, alloc));
     }
-    if (isBatch) out.append('"');
+    if (viaCmd) out.append('"');
     return try alloc.dupe(u8, out.slice());
 }
 
