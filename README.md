@@ -6,17 +6,19 @@ A tiny custom Windows shell written in **Zig**. **Starts in ~14 ms** (Windows Po
 
 - **Instant startup** — single `.exe`, ~1.4 MB
 - **Colored prompt** — shortened dir + git branch, read directly from `.git/HEAD` (no `git.exe` ever spawns)
-- **Tab completion** — command names for the first word, file paths for the rest
+- **Suggestions as you type**, as in fish — the newest history line that starts with what you typed is shown in grey, but only if it still makes sense here (the command exists, a `cd` target is a folder). With no history to go by, the one completion that fits is offered. **→**, **End**, **Ctrl-F** or **Ctrl-E** take it all; **Alt-→**, **Ctrl-→** or **Alt-F** take one word
+- **Abbreviations**, as in fish — `abbr -a gco git checkout`, then typing `gco` and Space (or Enter, `|`, `<`, `>`) turns it into `git checkout` on the line, so the history holds the real command. Put the word in quotes to keep it as typed. `abbr -a -p anywhere` for ones that also expand as arguments; `abbr -e`, `-r`, `-s`, `-l`, `-q` to erase, rename, show, list and query
+- **Tab completion** — command names for the first word, file paths for the rest (folders only after `cd` and `z`), `%NAME%` for variables. A match at the start of the name comes before one that only differs in case, and that before one in the middle
 - **Persistent history** with **Ctrl-R** incremental search (`%LOCALAPPDATA%\zap\history.txt`)
 - **Pipes and redirection** — `|`, `<`, `>`, `>>`
 - **`z <query>`** — frecency directory jumping (frequency × recency decay), learns as you `cd`
-- **Syntax highlighting as you type** — builtins green, known commands cyan, unknown commands red, strings brown, operators magenta
+- **Syntax highlighting as you type** — commands blue, what cannot be run red, arguments cyan, quotes yellow, pipes green, redirections bright cyan, `%VARIABLES%` magenta, and a path that exists is underlined
 - **`%VAR%` expansion** — cmd.exe-style environment variables
 - **OSC 7 folder reports** — after every `cd`/`z`, so terminals like [Berth](https://github.com/DavySc/Berth) can track your cwd for tab titles and "open new tab in current folder" (suppressed when output is piped or redirected)
 
 ### Builtins
 
-`cd [-]` · `z [query]` · `ls [-a]` (dirs first, colored) · `echo` · `pwd` · `clear` · `exit [code]` · `help`
+`cd [-]` · `z [query]` · `ls [-a]` (dirs first, colored) · `echo` · `pwd` · `clear` · `abbr` · `exit [code]` · `help`
 
 ## Build
 
@@ -78,6 +80,7 @@ Add a profile to `settings.json`:
 | File | Purpose |
 |---|---|
 | `%LOCALAPPDATA%\zap\history.txt` | command history (max 5000) |
+| `%LOCALAPPDATA%\zap\abbr.txt` | abbreviations, shared by every zap (`name`, `command` or `anywhere`, expansion — tab-separated) |
 | `%LOCALAPPDATA%\zap\dirs.db` | `z` frecency database (`count  last-visit  path`) |
 
 ## Design notes

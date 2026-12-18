@@ -387,6 +387,83 @@ pub fn main() void {
         s.has("screen", "alpha", t.screen);
     }
 
+    // --- like fish: suggestions and abbreviations ---------------------------------------
+
+    s.begin("typed at a terminal: a line from the history is suggested, and Right takes it");
+    {
+        const t = h.typeAt(&z, &.{ "echo suggested-one >> sug.txt", h.key.enter, "echo sugg", h.key.right, h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("sug.txt", "suggested-one\nsuggested-one\n", h.readFile(h.fmt("{s}\\sug.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: the suggestion is drawn after what was typed");
+    {
+        // a new zap: the line can only come from the saved history
+        const t = h.typeAt(&z, &.{ "echo sugg", h.key.ctrlC });
+        s.has("screen", "suggested-one >> sug.txt", t.screen);
+    }
+
+    s.begin("typed at a terminal: Ctrl-F and End take the suggestion too");
+    {
+        const t = h.typeAt(&z, &.{ "echo sugg", h.key.ctrlF, h.key.enter, "echo sugg", h.key.end, h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("sug.txt", "suggested-one\n" ++ "suggested-one\n" ++ "suggested-one\n" ++ "suggested-one\n", h.readFile(h.fmt("{s}\\sug.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: Enter runs what was typed, not the suggestion");
+    {
+        const t = h.typeAt(&z, &.{ "echo whole >> enter.txt", h.key.enter, "echo whole >> enter", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("enter.txt", "whole\n", h.readFile(h.fmt("{s}\\enter.txt", .{work})));
+        s.eq("enter", "whole\n", h.readFile(h.fmt("{s}\\enter", .{work})));
+    }
+
+    s.begin("typed at a terminal: Alt-Right takes one word of the suggestion");
+    {
+        const t = h.typeAt(&z, &.{ "echo wordone wordtwo >> word.txt", h.key.enter, "echo wordo", h.key.altRight, " >> word2.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("word2.txt", "wordone\n", h.readFile(h.fmt("{s}\\word2.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: with no history to go by, the one file that fits is suggested");
+    {
+        h.writeFile(h.fmt("{s}\\lonely-file.txt", .{work}), "from the lonely file\n");
+        const t = h.typeAt(&z, &.{ "probe cat < lonel", h.key.right, " > fallback.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("fallback.txt", "from the lonely file\n", h.readFile(h.fmt("{s}\\fallback.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: an abbreviation expands when Space is pressed");
+    {
+        const t = h.typeAt(&z, &.{ "abbr -a gsay echo abbreviated", h.key.enter, "gsay >> ab.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("ab.txt", "abbreviated\n", h.readFile(h.fmt("{s}\\ab.txt", .{work})));
+        s.has("the history holds the expanded line", "echo abbreviated >> ab.txt", h.readFile(h.fmt("{s}\\zap\\history.txt", .{appdata})));
+    }
+
+    s.begin("typed at a terminal: an abbreviation expands when Enter is pressed");
+    {
+        const t = h.typeAt(&z, &.{ "abbr -a zzmk 'echo entered >> abenter.txt'", h.key.enter, "zzmk", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("abenter.txt", "entered\n", h.readFile(h.fmt("{s}\\abenter.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: an abbreviation is left alone as an argument or in quotes");
+    {
+        // gsay was added by an earlier zap: abbreviations are kept in a file
+        const t = h.typeAt(&z, &.{ "echo gsay >> abarg.txt", h.key.enter, "'gsay' >> abquote.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("abarg.txt", "gsay\n", h.readFile(h.fmt("{s}\\abarg.txt", .{work})));
+        s.truth("the quoted word was not run as echo", !h.exists(h.fmt("{s}\\abquote.txt", .{work})) or h.readFile(h.fmt("{s}\\abquote.txt", .{work})).len == 0);
+    }
+
+    s.begin("typed at a terminal: an abbreviation expands before a pipe");
+    {
+        const t = h.typeAt(&z, &.{ "gsay| probe cat > abpipe.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("abpipe.txt", "abbreviated\n", h.readFile(h.fmt("{s}\\abpipe.txt", .{work})));
+    }
+
     // --- Ctrl-C --------------------------------------------------------------------------------
 
     s.begin("programs started by zap can be interrupted with Ctrl-C (was: Ctrl-C ignored)");

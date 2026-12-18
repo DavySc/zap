@@ -7,6 +7,7 @@ const prompt_mod = @import("prompt.zig");
 const exec = @import("exec.zig");
 const completer = @import("completer.zig");
 const highlight = @import("highlight.zig");
+const lineedit = @import("lineedit.zig");
 const zodb = @import("zodb.zig");
 
 const Sink = common.Sink;
@@ -146,11 +147,13 @@ fn runInteractive() i32 {
     replxx.replxx_set_completion_callback(rx, completer.completionCb, null);
     replxx.replxx_set_highlighter_callback(rx, highlight.callback, null);
     replxx.replxx_set_word_break_characters(rx, " \t|<>'\"");
+    lineedit.setup(rx);
 
     var arena = std.heap.ArenaAllocator.init(common.a);
     var consecutiveNulls: usize = 0;
     while (true) {
         _ = arena.reset(.retain_capacity);
+        lineedit.beforePrompt();
         const prompt = prompt_mod.makePrompt(arena.allocator());
         const raw = replxx.replxx_input(rx, prompt.ptr) orelse {
             Sink.stdOut().write("\n");
@@ -163,6 +166,7 @@ fn runInteractive() i32 {
         if (line.len == 0) continue;
         const lineZ = common.dupZ(line);
         replxx.replxx_history_add(rx, lineZ.ptr);
+        lineedit.entered(line);
         common.a.free(lineZ); // replxx copies into its own history
 
         var exitRequested = false;

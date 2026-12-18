@@ -25,6 +25,43 @@ pub const COLOR_DEFAULT: c_int = 1 << 16;
 pub const BOLD: c_int = 1 << 17;
 pub const UNDERLINE: c_int = 1 << 18;
 
+// key codes (REPLXX_KEY_* in replxx.h)
+const KEY_BASE: c_int = 0x110000;
+pub const KEY_RIGHT: c_int = KEY_BASE + 6;
+pub const KEY_END: c_int = KEY_BASE + 8;
+pub const KEY_ENTER: c_int = control('M');
+
+pub fn control(k: c_int) c_int {
+    return k | 0x02000000;
+}
+
+pub fn meta(k: c_int) c_int {
+    return k | 0x04000000;
+}
+
+// ReplxxAction values the shell invokes itself
+pub const ACTION_INSERT_CHARACTER: c_int = 0;
+pub const ACTION_MOVE_CURSOR_TO_END_OF_LINE: c_int = 15;
+pub const ACTION_MOVE_CURSOR_ONE_WORD_RIGHT: c_int = 17;
+pub const ACTION_MOVE_CURSOR_RIGHT: c_int = 21;
+pub const ACTION_COMMIT_LINE: c_int = 52;
+
+pub const ActionResult = c_int;
+pub const ACTION_RESULT_CONTINUE: ActionResult = 0;
+
+pub const Hints = opaque {};
+pub const HistoryScan = opaque {};
+pub const State = extern struct {
+    text: [*:0]const u8,
+    cursorPosition: c_int, // in code points
+};
+pub const HistoryEntry = extern struct {
+    timestamp: [*:0]const u8,
+    text: [*:0]const u8,
+};
+
+pub const HintFn = *const fn (input: [*:0]const u8, hints: *Hints, contextLen: *c_int, color: *c_int, userData: ?*anyopaque) callconv(.c) void;
+pub const KeyPressFn = *const fn (code: c_int, userData: ?*anyopaque) callconv(.c) ActionResult;
 pub const HighlighterFn = *const fn (input: [*:0]const u8, colors: [*]c_int, size: c_int, userData: ?*anyopaque) callconv(.c) void;
 pub const CompletionFn = *const fn (input: [*:0]const u8, completions: *Completions, contextLen: *c_int, userData: ?*anyopaque) callconv(.c) void;
 
@@ -40,3 +77,12 @@ pub extern fn replxx_history_load(rx: *Replxx, filename: [*:0]const u8) c_int;
 pub extern fn replxx_history_save(rx: *Replxx, filename: [*:0]const u8) c_int;
 pub extern fn replxx_add_completion(completions: *Completions, str: [*:0]const u8) void;
 pub extern fn replxx_add_color_completion(completions: *Completions, str: [*:0]const u8, color: c_int) void;
+pub extern fn replxx_set_hint_callback(rx: *Replxx, fn_: HintFn, userData: ?*anyopaque) void;
+pub extern fn replxx_add_hint(hints: *Hints, str: [*:0]const u8) void;
+pub extern fn replxx_bind_key(rx: *Replxx, code: c_int, handler: KeyPressFn, userData: ?*anyopaque) void;
+pub extern fn replxx_invoke(rx: *Replxx, action: c_int, code: c_uint) ActionResult;
+pub extern fn replxx_get_state(rx: *Replxx, state: *State) void;
+pub extern fn replxx_set_state(rx: *Replxx, state: *State) void;
+pub extern fn replxx_history_scan_start(rx: *Replxx) *HistoryScan;
+pub extern fn replxx_history_scan_stop(rx: *Replxx, scan: *HistoryScan) void;
+pub extern fn replxx_history_scan_next(rx: *Replxx, scan: *HistoryScan, entry: *HistoryEntry) c_int;
