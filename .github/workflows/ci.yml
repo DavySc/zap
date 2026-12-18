@@ -15,3 +15,7 @@ jobs:
         run: pip install ziglang==0.17.1
       - name: Build
         run: python -m ziglang build
+      - name: Unit tests
+        run: python -m ziglang build test --summary all
+      - name: End-to-end tests
+        run: python -m ziglang build e2e
