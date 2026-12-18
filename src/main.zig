@@ -138,40 +138,65 @@ pub fn main() u8 {
 
     const args = collectArgs() catch return 1;
 
-    var oneShotMode = false;
-    var oneShotCmd = common.List(u8){};
-    for (args[1..], 1..) |arg, idx| {
-        if (std.mem.eql(u8, arg, "-c")) {
-            oneShotMode = true;
-            for (args[idx + 1 ..], 0..) |rest, j| {
-                if (j > 0) oneShotCmd.append(' ');
-                oneShotCmd.appendSlice(rest);
-            }
-            break;
-        }
-        if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
+    // Options count only as the first argument: anything later belongs to
+    // the command being run (`zap git --version` asks git, not zap).
+    if (args.len > 1) {
+        const first = args[1];
+        if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version")) {
             Sink.stdOut().write("zap 1.0 (zig)\n");
             return 0;
         }
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+        if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
             Sink.stdOut().write("usage: zap [-c \"command\"] | [-v] | [-h]\n");
             return 0;
         }
-    }
-    if (oneShotMode) return exitCode(oneShot(oneShotCmd.slice()));
-    if (args.len > 1 and args[1].len > 0 and args[1][0] != '-') {
-        var cmd = common.List(u8){};
-        for (args[1..], 0..) |rest, j| {
-            if (j > 0) cmd.append(' ');
-            cmd.appendSlice(rest);
+        if (std.mem.eql(u8, first, "-c")) {
+            // a command line, as typed; several arguments are joined
+            var cmd = common.List(u8){};
+            for (args[2..], 0..) |rest, j| {
+                if (j > 0) cmd.append(' ');
+                cmd.appendSlice(rest);
+            }
+            return exitCode(oneShot(cmd.slice()));
         }
-        return exitCode(oneShot(cmd.slice()));
+        if (first.len > 0 and first[0] != '-') {
+            // one argument is a whole command line (same as -c)
+            if (args.len == 2) return exitCode(oneShot(first));
+            // several are a command and its arguments, already split by
+            // whoever started us: quote them so the parser sees the same words
+            var cmd = common.List(u8){};
+            for (args[1..], 0..) |rest, j| {
+                if (j > 0) cmd.append(' ');
+                appendQuoted(&cmd, rest);
+            }
+            return exitCode(oneShot(cmd.slice()));
+        }
     }
 
     return exitCode(runInteractive());
 }
 
-fn runInteractive() i32 {    const rx = replxx.replxx_init();
+// one word for parseLine: single quotes keep spaces, operators and double
+// quotes literal, and a single quote itself goes in double quotes (%NAME% is
+// still expanded, as it is everywhere)
+fn appendQuoted(out: *common.List(u8), arg: []const u8) void {
+    if (arg.len != 0 and std.mem.indexOfAny(u8, arg, " \t\r\n|<>'\"") == null) {
+        out.appendSlice(arg);
+        return;
+    }
+    out.append('\'');
+    for (arg) |c| {
+        if (c == '\'') {
+            out.appendSlice("'\"'\"'");
+        } else {
+            out.append(c);
+        }
+    }
+    out.append('\'');
+}
+
+fn runInteractive() i32 {
+    const rx = replxx.replxx_init();
     defer replxx.replxx_end(rx);
 
     const historyPath = common.dupZ(common.historyFile());

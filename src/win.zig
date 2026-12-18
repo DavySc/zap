@@ -199,7 +199,12 @@ pub fn readFileAlloc(path: []const u8, alloc: std.mem.Allocator) ?[]u8 {
         if (ReadFile(h, bytes.ptr + total, @intCast(bytes.len - total), &got, null) == 0 or got == 0) break;
         total += got;
     }
-    return bytes[0..total];
+    // all of it or nothing: callers rewrite files from what they read
+    if (total != bytes.len) {
+        alloc.free(bytes);
+        return null;
+    }
+    return bytes;
 }
 
 pub fn openRead(path: []const u8, alloc: std.mem.Allocator) ?HANDLE {
@@ -234,6 +239,65 @@ pub fn openWriteEx(path: []const u8, append: bool, alloc: std.mem.Allocator, inh
 }
 
 extern "kernel32" fn SetFilePointerEx(h: HANDLE, dist: i64, newPos: ?*i64, method: DWORD) BOOL;
+
+extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: DWORD) BOOL;
+extern "kernel32" fn DeleteFileW(path: [*:0]const u16) BOOL;
+extern "kernel32" fn GetCurrentProcessId() DWORD;
+extern "kernel32" fn FlushFileBuffers(h: HANDLE) BOOL;
+extern "kernel32" fn Sleep(ms: DWORD) void;
+const MOVEFILE_REPLACE_EXISTING: DWORD = 1;
+
+// Replace a file in one step: write a temp file next to it, then rename it
+// over the original. A reader sees the old contents or the new, never half,
+// and a failed write leaves the original alone.
+pub fn writeFileAtomic(path: []const u8, bytes: []const u8, alloc: std.mem.Allocator) bool {
+    const tmp = std.fmt.allocPrint(alloc, "{s}.{d}.tmp", .{ path, GetCurrentProcessId() }) catch return false;
+    defer alloc.free(tmp);
+    const tmpW = utf8ToUtf16Z(tmp) catch return false;
+    defer alloc.free(tmpW);
+    const pathW = utf8ToUtf16Z(path) catch return false;
+    defer alloc.free(pathW);
+
+    const h = openWrite(tmp, false, alloc) orelse return false;
+    var ok = true;
+    var off: usize = 0;
+    while (off < bytes.len) {
+        var n: DWORD = 0;
+        const chunk: DWORD = @intCast(@min(bytes.len - off, 1 << 20));
+        if (WriteFile(h, bytes.ptr + off, chunk, &n, null) == 0 or n == 0) {
+            ok = false;
+            break;
+        }
+        off += n;
+    }
+    if (ok) ok = FlushFileBuffers(h) != 0;
+    _ = CloseHandle(h);
+    if (ok) {
+        // the rename fails while someone else has the file open (another
+        // shell reading it, a virus scanner): give them a moment
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            ok = MoveFileExW(tmpW.ptr, pathW.ptr, MOVEFILE_REPLACE_EXISTING) != 0;
+            if (ok or tries == 5) break;
+            Sleep(10);
+        }
+    }
+    if (!ok) _ = DeleteFileW(tmpW.ptr);
+    return ok;
+}
+
+// the first bytes of a file, into the caller's buffer
+pub fn readFilePrefix(path: []const u8, buf: []u8, alloc: std.mem.Allocator) ?[]u8 {
+    const h = openRead(path, alloc) orelse return null;
+    defer _ = CloseHandle(h);
+    var total: usize = 0;
+    while (total < buf.len) {
+        var got: DWORD = 0;
+        if (ReadFile(h, buf.ptr + total, @intCast(buf.len - total), &got, null) == 0 or got == 0) break;
+        total += got;
+    }
+    return buf[0..total];
+}
 
 pub fn writeFileAll(path: []const u8, bytes: []const u8, alloc: std.mem.Allocator) bool {
     const h = openWrite(path, false, alloc) orelse return false;

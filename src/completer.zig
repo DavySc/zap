@@ -8,7 +8,6 @@ const exec = @import("exec.zig");
 
 const List = common.List;
 const a = common.a;
-const breakChars = " \t|<>'\"";
 
 fn ciPrefix(prefix: []const u8, s: []const u8) bool {
     if (prefix.len > s.len) return false;
@@ -26,15 +25,40 @@ fn arenaDupZ(s: []const u8) [:0]u8 {
     return buf[0..s.len :0];
 }
 
-fn addMatches(completions: *replxx.Completions, prefix: []const u8, candidates: []const []const u8) void {
+// Candidates are collected first and quoted as one set: replxx extends the
+// word by what they have in common, so either all of them start with a quote
+// or none does. A set is quoted when the user opened a quote or when any
+// member would be split by the tokenizer. A folder is left open, so the next
+// Tab carries on inside it.
+const Candidate = struct { text: []const u8, isDir: bool };
+var found: List(Candidate) = .{};
+
+fn addCandidate(text: []const u8, isDir: bool) void {
+    found.append(.{ .text = cbArena.allocator().dupe(u8, text) catch unreachable, .isDir = isDir });
+}
+
+fn flushCandidates(completions: *replxx.Completions, openQuote: u8) void {
+    var q = openQuote;
+    for (found.slice()) |c| {
+        if (q == 0 and std.mem.indexOfAny(u8, c.text, " \t|<>'") != null) q = '"';
+        if (q == '\'' and std.mem.indexOfScalar(u8, c.text, '\'') != null) q = '"';
+    }
+    const quote: []const u8 = if (q == 0) "" else if (q == '"') "\"" else "'";
+    for (found.slice()) |c| {
+        const out = common.concat(&.{ quote, c.text, if (c.isDir) "" else quote });
+        defer a.free(out);
+        replxx.replxx_add_completion(completions, arenaDupZ(out).ptr);
+    }
+    found.len = 0;
+}
+
+fn addMatches(prefix: []const u8, candidates: []const []const u8) void {
     for (candidates) |c| {
-        if (!ciPrefix(prefix, c)) continue;
-        const z = arenaDupZ(c);
-        replxx.replxx_add_completion(completions, z.ptr);
+        if (ciPrefix(prefix, c)) addCandidate(c, false);
     }
 }
 
-fn addPathMatches(completions: *replxx.Completions, dirPart: []const u8, prefix: []const u8) void {
+fn addPathMatches(dirPart: []const u8, prefix: []const u8) void {
     const Row = struct { name: []u8, isDir: bool };
     var rows = List(Row){};
     const listDir = if (dirPart.len == 0) "." else dirPart;
@@ -50,52 +74,72 @@ fn addPathMatches(completions: *replxx.Completions, dirPart: []const u8, prefix:
     it.close();
     const S = struct {
         fn less(_: void, x: Row, y: Row) bool {
-            return std.mem.lessThan(u8, common.toLower(x.name), common.toLower(y.name));
+            return std.ascii.lessThanIgnoreCase(x.name, y.name);
         }
     };
     std.mem.sort(Row, rows.slice(), {}, S.less);
     for (rows.slice()) |r| {
         const suffix: []const u8 = if (r.isDir) "\\" else "";
         const text = common.concat(&.{ dirPart, r.name, suffix });
-        const z = arenaDupZ(text);
-        replxx.replxx_add_completion(completions, z.ptr);
+        defer a.free(text);
+        addCandidate(text, r.isDir);
     }
 }
 
 pub fn completionCb(input: [*:0]const u8, completions: *replxx.Completions, contextLen: *c_int, userData: ?*anyopaque) callconv(.c) void {
     _ = userData;
     _ = cbArena.reset(.retain_capacity);
+    found.len = 0;
     const line = std.mem.span(input);
+    contextLen.* = 0;
     if (line.len == 0) return;
 
-    // start of current word
-    var start = line.len;
-    while (start > 0 and std.mem.indexOfScalar(u8, breakChars, line[start - 1]) == null) start -= 1;
-    const word = line[start..];
-    contextLen.* = @intCast(win.codePoints(word));
-    if (word.len == 0) return;
-
-    // is this the first token of the line?
-    var first = true;
-    for (line[0..start]) |c| {
-        if (std.mem.indexOfScalar(u8, breakChars, c) == null) {
-            first = false;
-            break;
+    // Find the word being typed the way the tokenizer splits the line: quotes
+    // group (and are not part of the word), `|` starts a new command.
+    var word = List(u8){};
+    defer if (word.items.len != 0) a.free(word.items);
+    var wordStart: ?usize = null;
+    var inQuote: u8 = 0;
+    var atCommand = true; // the next word names a command
+    var wordIsCommand = false;
+    for (line, 0..) |c, i| {
+        if (inQuote != 0) {
+            if (c == inQuote) inQuote = 0 else word.append(c);
+            continue;
         }
+        if (c == ' ' or c == '\t' or c == '|' or c == '<' or c == '>') {
+            wordStart = null;
+            if (c == '|') atCommand = true;
+            continue;
+        }
+        if (wordStart == null) {
+            wordStart = i;
+            word.len = 0;
+            wordIsCommand = atCommand;
+            atCommand = false;
+        }
+        if (c == '"' or c == '\'') inQuote = c else word.append(c);
     }
+    const start = wordStart orelse return;
+    // the whole word is replaced, its opening quote included
+    contextLen.* = @intCast(win.codePoints(line[start..]));
+    const text = word.slice();
+    if (text.len == 0) return;
+    const first = line[start];
+    const openQuote: u8 = if (first == '"' or first == '\'') first else 0;
 
-    if (first and std.mem.indexOfAny(u8, word, "/\\") == null) {
-        addMatches(completions, word, builtins.builtinNames());
-        addMatches(completions, word, exec.pathCommandNames());
+    if (wordIsCommand and std.mem.indexOfAny(u8, text, "/\\") == null) {
+        addMatches(text, builtins.builtinNames());
+        addMatches(text, exec.pathCommandNames());
+        flushCandidates(completions, openQuote);
         return;
     }
 
     // path completion: split into directory part + prefix
-    if (std.mem.lastIndexOfAny(u8, word, "/\\")) |sep| {
-        const dirPart = word[0 .. sep + 1];
-        const prefix = word[sep + 1 ..];
-        addPathMatches(completions, dirPart, prefix);
+    if (std.mem.lastIndexOfAny(u8, text, "/\\")) |sep| {
+        addPathMatches(text[0 .. sep + 1], text[sep + 1 ..]);
     } else {
-        addPathMatches(completions, "", word);
+        addPathMatches("", text);
     }
+    flushCandidates(completions, openQuote);
 }

@@ -75,11 +75,17 @@ fn doZ(argv: []const []const u8, sink: Sink) i32 {
         sink.print("z: no match: {s}\n", .{query.slice()});
         return 1;
     }
+    const old = win.currentDir(common.a);
     if (!win.setCurrentDir(dest, common.a)) {
         sink.print("z: cannot enter: {s}\n", .{dest});
-        zodb.record(dest); // decayed entry will lose to fresh ones
+        // Deleted for good (its drive is there, the folder is not): drop it,
+        // or it would keep winning. A drive that is merely unplugged or
+        // offline keeps its entries.
+        const driveThere = dest.len >= 3 and dest[1] == ':' and win.isDirectory(dest[0..3], common.a);
+        if (driveThere and !win.fileExists(dest, common.a)) zodb.forget(dest);
         return 1;
     }
+    prevDir = old;
     zodb.record(dest);
     reportFolder(sink);
     return 0;
@@ -109,29 +115,50 @@ fn doLs(argv: []const []const u8, sink: Sink) i32 {
     for (argv[1..]) |arg| {
         if (std.mem.eql(u8, arg, "-a") or std.mem.eql(u8, arg, "--all")) {
             all = true;
+        } else if (arg.len > 1 and arg[0] == '-' and !win.fileExists(arg, common.a)) {
+            sink.print("ls: unknown option: {s}\n", .{arg});
+            return 2;
         } else {
             paths.append(arg);
         }
     }
     if (paths.len == 0) paths.append(".");
 
+    var rc: i32 = 0;
     for (paths.slice()) |p| {
         if (paths.len > 1) sink.print("{s}:\n", .{p});
-        if (!win.isDirectory(p, common.a)) {
-            sink.print("{s}\n", .{renderName(p, false, color)});
+        // a wildcard lists what it matches; a plain name is a folder or a file
+        // (only in the last part of the path: \\?\C:\x is not a wildcard)
+        const leafAt = if (std.mem.lastIndexOfAny(u8, p, "\\/")) |sep| sep + 1 else 0;
+        const leaf = p[leafAt..];
+        const isGlob = std.mem.indexOfAny(u8, leaf, "*?") != null;
+        // a pattern that asks for dot names gets them
+        const showHidden = all or (isGlob and leaf[0] == '.');
+        if (!isGlob and !win.isDirectory(p, common.a)) {
+            if (win.fileExists(p, common.a)) {
+                sink.print("{s}\n", .{renderName(p, false, color)});
+            } else {
+                sink.print("ls: no such file or directory: {s}\n", .{p});
+                rc = 1;
+            }
             continue;
         }
         const Row = struct { sortKey: []u8, isDir: bool, rendered: []const u8 };
         var rows = List(Row){};
-        const pattern = common.concat(&.{ p, "\\*" });
+        const pattern = if (isGlob) p else common.concat(&.{ p, "\\*" });
         var it = win.FindIter.open(pattern, common.a) orelse {
-            sink.print("ls: cannot list {s}\n", .{p});
-            return 1;
+            if (isGlob) {
+                sink.print("ls: no matches: {s}\n", .{p});
+            } else {
+                sink.print("ls: cannot list {s}\n", .{p});
+            }
+            rc = 1;
+            continue;
         };
         while (it.next()) |_| {
             const name = it.name(common.a);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            if (!all and name.len > 0 and name[0] == '.') continue;
+            if (!showHidden and name.len > 0 and name[0] == '.') continue;
             const isDir = it.isDir();
             rows.append(.{ .sortKey = common.toLower(name), .isDir = isDir, .rendered = renderName(name, isDir, color) });
         }
@@ -142,10 +169,15 @@ fn doLs(argv: []const []const u8, sink: Sink) i32 {
                 return std.mem.lessThan(u8, x.sortKey, y.sortKey);
             }
         };
+        if (isGlob and rows.len == 0) {
+            sink.print("ls: no matches: {s}\n", .{p});
+            rc = 1;
+            continue;
+        }
         std.mem.sort(Row, rows.slice(), {}, S.less);
         for (rows.slice()) |r| sink.print("{s}\n", .{r.rendered});
     }
-    return 0;
+    return rc;
 }
 
 fn doHelp(sink: Sink) i32 {
@@ -167,6 +199,11 @@ pub fn isBuiltin(name: []const u8) bool {
         if (common.ciEql(name, n)) return true;
     }
     return false;
+}
+
+// builtins that change the shell (folder, z database) rather than just print
+pub fn changesState(name: []const u8) bool {
+    return common.ciEql(name, "cd") or common.ciEql(name, "z");
 }
 
 pub fn builtinNames() []const []const u8 {

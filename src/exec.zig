@@ -56,6 +56,10 @@ fn expandVars(s: []const u8) []u8 {
     return out.slice();
 }
 
+fn endsWord(line: []const u8, at: usize) bool {
+    return at >= line.len or std.mem.indexOfScalar(u8, " \t\r|<>", line[at]) != null;
+}
+
 pub fn parseLine(line: []const u8) ParseResult {
     var r = ParseResult{};
     var toks = List(Tok){};
@@ -93,8 +97,16 @@ pub fn parseLine(line: []const u8) ParseResult {
             const ch = line[i];
             if (ch == '"') {
                 i += 1;
+                var innerOpen = false;
                 while (i < line.len and line[i] != '"') {
-                    if (line[i] == '\\' and i + 1 < line.len and line[i + 1] == '"') {
+                    // \" is a quote inside the string ("say \"hi\" twice"),
+                    // with one exception: when the word ends right after it
+                    // and no inner quote is waiting to be closed, it is a
+                    // path's trailing backslash and the closing quote
+                    // ("C:\Program Files\")
+                    const escaped = line[i] == '\\' and i + 1 < line.len and line[i + 1] == '"';
+                    if (escaped and (innerOpen or !endsWord(line, i + 2))) {
+                        innerOpen = !innerOpen;
                         w.append('"');
                         i += 2;
                     } else {
@@ -350,117 +362,147 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
     if (pr.stages.len == 0) return 0;
     forgetStale();
 
-    const first = pr.stages.slice()[0];
-    if (pr.stages.len == 1 and builtins.isBuiltin(first.argv.slice()[0])) {
-        if (first.inFile.len != 0) {
-            const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
-            errSink.print("zap: '<' is not supported for builtins\n", .{});
-            return 2;
-        }
-        var out = sink;
-        if (first.outFile.len != 0) {
-            const h = openWriteFile(first.outFile, first.append);
-            if (h == win.INVALID_HANDLE_VALUE) {
-                const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
-                errSink.print("zap: cannot open {s}\n", .{first.outFile});
-                return 1;
-            }
-            out = Sink.fromHandle(h);
-        }
-        const rc = builtins.runBuiltin(first.argv.slice(), out);
-        if (out.h != sink.h and out.h != win.INVALID_HANDLE_VALUE) _ = win.CloseHandle(out.h);
-        return rc;
-    }
-
+    const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
     var procs = List(win.HANDLE){};
+    var threads = List(std.Thread){};
     var prevRead: win.HANDLE = null;
     var rc: i32 = 0;
-    var spawnedAny = false;
+    var failed = false; // a stage could not be set up: rc says why
+    var lastIsBuiltin = false; // rc is that builtin's own result
 
     for (pr.stages.slice(), 0..) |*s, i| {
         const argv = s.argv.slice();
-        const exe = resolveCommand(argv[0]);
-        if (exe.len == 0) {
-            const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
-            errSink.print("zap: command not found: {s}\n", .{argv[0]});
-            if (prevRead != null) _ = win.CloseHandle(prevRead);
-            rc = 127;
-            break;
+        const last = i + 1 == pr.stages.len;
+        const isBuiltin = builtins.isBuiltin(argv[0]);
+        var exe: []const u8 = "";
+        if (isBuiltin) {
+            if (i == 0 and s.inFile.len != 0) {
+                errSink.print("zap: '<' is not supported for builtins\n", .{});
+                rc = 2;
+                failed = true;
+                break;
+            }
+        } else {
+            exe = resolveCommand(argv[0]);
+            if (exe.len == 0) {
+                errSink.print("zap: command not found: {s}\n", .{argv[0]});
+                if (prevRead != null) _ = win.CloseHandle(prevRead);
+                rc = 127;
+                failed = true;
+                break;
+            }
         }
 
-        var hIn: win.HANDLE = undefined;
-        if (i == 0) {
-            hIn = if (s.inFile.len != 0) openReadFile(s.inFile) else win.stdHandle(win.STD_INPUT_HANDLE);
-        } else {
+        // input first: nothing else is opened (or truncated) if it fails
+        var hIn: win.HANDLE = win.stdHandle(win.STD_INPUT_HANDLE);
+        var ownIn = false;
+        if (i > 0) {
             hIn = prevRead;
+            ownIn = true;
+        } else if (s.inFile.len != 0) {
+            hIn = openReadFile(s.inFile);
+            if (hIn == win.INVALID_HANDLE_VALUE) {
+                errSink.print("zap: cannot open {s}\n", .{s.inFile});
+                rc = 1;
+                failed = true;
+                break;
+            }
+            ownIn = true;
         }
+
         var nextRead: win.HANDLE = null;
-        var nextWrite: win.HANDLE = null;
-        var hOut: win.HANDLE = undefined;
-        if (i + 1 < pr.stages.len) {
+        var hOut: win.HANDLE = win.stdHandle(win.STD_OUTPUT_HANDLE);
+        var ownOut = false;
+        if (!last) {
             // not inheritable: win.spawn marks just the ends a child is given.
             // A writer that also inherited the read end of its own pipe would
             // never see the pipe break when its reader exits, and would hang.
-            if (win.CreatePipe(&nextRead, &nextWrite, null, 0) == 0) {
-                const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
+            if (win.CreatePipe(&nextRead, &hOut, null, 64 * 1024) == 0) {
                 errSink.print("zap: pipe creation failed\n", .{});
-                if (i > 0 and prevRead != null) _ = win.CloseHandle(prevRead);
+                if (ownIn) _ = win.CloseHandle(hIn);
                 rc = 127;
+                failed = true;
                 break;
             }
-            hOut = nextWrite;
-        } else {
-            hOut = if (s.outFile.len != 0) openWriteFile(s.outFile, s.append) else win.stdHandle(win.STD_OUTPUT_HANDLE);
+            ownOut = true;
+        } else if (s.outFile.len != 0) {
+            hOut = openWriteFile(s.outFile, s.append);
+            if (hOut == win.INVALID_HANDLE_VALUE) {
+                errSink.print("zap: cannot open {s}\n", .{s.outFile});
+                if (ownIn) _ = win.CloseHandle(hIn);
+                rc = 1;
+                failed = true;
+                break;
+            }
+            ownOut = true;
         }
 
-        if (hIn == win.INVALID_HANDLE_VALUE) {
-            const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
-            errSink.print("zap: cannot open {s}\n", .{s.inFile});
-            if (nextWrite != null) _ = win.CloseHandle(nextWrite);
-            if (nextRead != null) _ = win.CloseHandle(nextRead);
-            rc = 1;
-            break;
-        }
-        if (hOut == win.INVALID_HANDLE_VALUE) {
-            const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
-            errSink.print("zap: cannot open {s}\n", .{s.outFile});
-            if (i > 0 or s.inFile.len != 0) {
-                if (hIn != null) _ = win.CloseHandle(hIn);
+        if (isBuiltin) {
+            // builtins read nothing; whoever feeds them sees a closed pipe
+            if (ownIn) _ = win.CloseHandle(hIn);
+            if (last) {
+                // one builtin at a time: earlier ones finish first
+                for (threads.slice()) |t| t.join();
+                threads.len = 0;
+                rc = builtins.runBuiltin(argv, if (ownOut) Sink.fromHandle(hOut) else sink);
+                if (ownOut) _ = win.CloseHandle(hOut);
+                lastIsBuiltin = true;
+                break;
             }
-            if (nextRead != null) _ = win.CloseHandle(nextRead);
-            rc = 1;
-            break;
+            // cd and z change the shell itself, so they run here and now,
+            // before the next stage starts; what they print fits in the pipe
+            if (builtins.changesState(argv[0])) {
+                _ = builtins.runBuiltin(argv, Sink.fromHandle(hOut));
+                _ = win.CloseHandle(hOut);
+                prevRead = nextRead;
+                continue;
+            }
+            // Anything else may print more than a pipe holds, and the reader
+            // is not running yet: it writes from a thread of its own.
+            const t = std.Thread.spawn(.{}, builtinIntoPipe, .{ argv, hOut }) catch {
+                errSink.print("zap: cannot run {s} in a pipeline\n", .{argv[0]});
+                _ = win.CloseHandle(hOut);
+                _ = win.CloseHandle(nextRead);
+                rc = 1;
+                failed = true;
+                break;
+            };
+            threads.append(t);
+            prevRead = nextRead;
+            continue;
         }
 
         const spawned = win.spawn(exe, argv, hIn, hOut, win.stdHandle(win.STD_ERROR_HANDLE), a);
-
-        const closeIn = (i > 0) or (s.inFile.len != 0 and i == 0);
-        const closeOut = (i + 1 < pr.stages.len) or (s.outFile.len != 0);
-        if (closeIn and hIn != null) _ = win.CloseHandle(hIn);
-        // (covers nextWrite, which is hOut whenever there is a next stage)
-        if (closeOut and hOut != null) _ = win.CloseHandle(hOut);
+        const spawnErr = win.GetLastError();
+        if (ownIn) _ = win.CloseHandle(hIn);
+        if (ownOut) _ = win.CloseHandle(hOut);
 
         if (spawned == null) {
-            const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
-            errSink.print("zap: failed to start {s} (error {d})\n", .{ argv[0], win.GetLastError() });
+            errSink.print("zap: failed to start {s} (error {d})\n", .{ argv[0], spawnErr });
             if (nextRead != null) _ = win.CloseHandle(nextRead);
             rc = 127;
+            failed = true;
             break;
         }
         _ = win.CloseHandle(spawned.?.hThread);
         procs.append(spawned.?.hProcess);
-        spawnedAny = true;
         prevRead = nextRead;
     }
 
-    if (spawnedAny) {
-        for (procs.slice()) |h| _ = win.WaitForSingleObject(h, win.INFINITE);
+    for (procs.slice()) |h| _ = win.WaitForSingleObject(h, win.INFINITE);
+    for (threads.slice()) |t| t.join();
+    if (!failed and !lastIsBuiltin and procs.len != 0) {
         var code: win.DWORD = 0;
         _ = win.GetExitCodeProcess(procs.slice()[procs.len - 1], &code);
         rc = @bitCast(code);
-        for (procs.slice()) |h| _ = win.CloseHandle(h);
     }
+    for (procs.slice()) |h| _ = win.CloseHandle(h);
     return rc;
+}
+
+fn builtinIntoPipe(argv: []const []const u8, pipe: win.HANDLE) void {
+    _ = builtins.runBuiltin(argv, Sink.fromHandle(pipe));
+    _ = win.CloseHandle(pipe);
 }
 
 // zig's own error plumbing for spawn failures

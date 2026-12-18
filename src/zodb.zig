@@ -13,12 +13,15 @@ pub const Entry = struct {
 };
 
 var entries: List(Entry) = .{};
-var loaded = false;
 
-fn load() void {
-    if (loaded) return;
-    loaded = true;
-    const bytes = win.readFileAlloc(common.zdbFile(), common.a) orelse return;
+// Reads the file afresh every time, because other shells write it too. False
+// when the file is there but could not be read: then nothing may be saved, or
+// one bad read would wipe the database.
+fn load() bool {
+    for (entries.slice()) |e| common.a.free(e.path);
+    entries.len = 0;
+    const file = common.zdbFile();
+    const bytes = win.readFileAlloc(file, common.a) orelse return !win.fileExists(file, common.a);
     defer common.a.free(bytes);
     var it = std.mem.splitScalar(u8, bytes, '\n');
     while (it.next()) |lineRaw| {
@@ -32,20 +35,24 @@ fn load() void {
         if (path.len == 0) continue;
         entries.append(.{ .path = common.a.dupe(u8, path) catch unreachable, .count = count, .last = last });
     }
+    return true;
 }
 
 fn save() void {
     var out = List(u8){};
+    defer if (out.items.len != 0) common.a.free(out.items);
     for (entries.slice()) |e| {
         const line = std.fmt.allocPrint(common.a, "{d}\t{d}\t{s}\n", .{ e.count, e.last, e.path }) catch continue;
         out.appendSlice(line);
         common.a.free(line);
     }
-    _ = win.writeFileAll(common.zdbFile(), out.slice(), common.a);
+    _ = win.writeFileAtomic(common.zdbFile(), out.slice(), common.a);
 }
 
+// Load, change one entry, save: the whole of it takes a moment, so two shells
+// only lose a visit if they record in that same moment.
 pub fn record(path: []const u8) void {
-    load();
+    if (!load()) return;
     const now = win.nowUnixSec();
     for (entries.slice()) |*e| {
         if (std.ascii.eqlIgnoreCase(e.path, path)) {
@@ -59,6 +66,18 @@ pub fn record(path: []const u8) void {
     save();
 }
 
+pub fn forget(path: []const u8) void {
+    if (!load()) return;
+    for (entries.slice(), 0..) |e, i| {
+        if (!std.ascii.eqlIgnoreCase(e.path, path)) continue;
+        common.a.free(e.path);
+        entries.items[i] = entries.items[entries.len - 1];
+        entries.len -= 1;
+        save();
+        return;
+    }
+}
+
 fn score(e: Entry, now: i64) f64 {
     const ageSec: f64 = @floatFromInt(now - e.last);
     const ageDays = ageSec / 86400.0;
@@ -66,14 +85,17 @@ fn score(e: Entry, now: i64) f64 {
     return count * @exp(-ageDays / 14.0); // ~half-weight every ~10 days
 }
 
+// the caller owns the returned path (the list is reloaded on the next call)
 pub fn best(query: []const u8) []const u8 {
-    load();
+    _ = load();
     const now = win.nowUnixSec();
     const q = common.toLower(query);
     var bestPath: []const u8 = "";
     var bestScore: f64 = 0;
+    defer common.a.free(q);
     for (entries.slice()) |e| {
         const p = common.toLower(e.path);
+        defer common.a.free(p);
         if (q.len == 0 or std.mem.indexOf(u8, p, q) != null) {
             const s = score(e, now);
             if (s > bestScore) {
@@ -82,11 +104,12 @@ pub fn best(query: []const u8) []const u8 {
             }
         }
     }
-    return bestPath;
+    return common.a.dupe(u8, bestPath) catch unreachable;
 }
 
+// valid until the next call into this file
 pub fn top(n: usize) []Entry {
-    load();
+    _ = load();
     const now = win.nowUnixSec();
     const S = struct {
         fn less(now2: i64, x: Entry, y: Entry) bool {
