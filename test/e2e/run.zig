@@ -342,6 +342,50 @@ pub fn main() void {
     s.begin("a session's commands are saved to the history file");
     s.has("history.txt", "z alp", h.readFile(h.fmt("{s}\\zap\\history.txt", .{appdata})));
 
+    // --- at a terminal (typed keys) ----------------------------------------------------
+
+    s.begin("typed at a terminal: a line runs when Enter is pressed");
+    {
+        const t = h.typeAt(&z, &.{ "echo typed >> typed.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("typed.txt", "typed\n", h.readFile(h.fmt("{s}\\typed.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: Tab completes a command name");
+    {
+        const t = h.typeAt(&z, &.{ "argd", h.key.tab, " completed > tab.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("tab.txt", "[completed]\n", h.readFile(h.fmt("{s}\\tab.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: Tab completes a file name");
+    {
+        h.writeFile(h.fmt("{s}\\unique-name.txt", .{work}), "from the file\n");
+        const t = h.typeAt(&z, &.{ "probe cat < uniq", h.key.tab, " > tabfile.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("tabfile.txt", "from the file\n", h.readFile(h.fmt("{s}\\tabfile.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: Up brings back the last line");
+    {
+        const t = h.typeAt(&z, &.{ "echo again >> up.txt", h.key.enter, h.key.up, h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("up.txt", "again\nagain\n", h.readFile(h.fmt("{s}\\up.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: Ctrl-C drops the line being typed and zap carries on");
+    {
+        const t = h.typeAt(&z, &.{ "echo dropped >> ctrlc.txt", h.key.ctrlC, "echo kept >> ctrlc.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("ctrlc.txt", "kept\n", h.readFile(h.fmt("{s}\\ctrlc.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: the prompt shows the folder");
+    {
+        const t = h.typeAt(&z, &.{ "cd alpha", h.key.enter });
+        s.has("screen", "alpha", t.screen);
+    }
+
     // --- Ctrl-C --------------------------------------------------------------------------------
 
     s.begin("programs started by zap can be interrupted with Ctrl-C (was: Ctrl-C ignored)");

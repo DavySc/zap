@@ -276,6 +276,141 @@ pub const Zap = struct {
     }
 };
 
+// --- a terminal ---------------------------------------------------------------------
+//
+// zap attached to a pseudo-console (ConPTY), which is what Windows Terminal
+// gives it: the line editor is live, so keys can be typed at it. What comes
+// back is a stream of screen-drawing sequences, awkward to compare; tests are
+// better off having the typed commands write files and checking those.
+
+const COORD = extern struct { x: i16, y: i16 };
+const STARTUPINFOEXW = extern struct { info: STARTUPINFOW, attrs: ?*anyopaque };
+extern "kernel32" fn CreatePipe(r: *HANDLE, wr: *HANDLE, sa: ?*anyopaque, size: DWORD) callconv(.winapi) BOOL;
+extern "kernel32" fn CreatePseudoConsole(size: COORD, in: HANDLE, out: HANDLE, flags: DWORD, pc: *HANDLE) callconv(.winapi) i32;
+extern "kernel32" fn ClosePseudoConsole(pc: HANDLE) callconv(.winapi) void;
+extern "kernel32" fn InitializeProcThreadAttributeList(list: ?*anyopaque, count: DWORD, flags: DWORD, size: *usize) callconv(.winapi) BOOL;
+extern "kernel32" fn UpdateProcThreadAttribute(list: ?*anyopaque, flags: DWORD, attr: usize, value: ?*anyopaque, size: usize, prev: ?*anyopaque, ret: ?*usize) callconv(.winapi) BOOL;
+
+pub const key = struct {
+    pub const enter = "\r";
+    pub const tab = "\t";
+    pub const up = "\x1b[A";
+    pub const down = "\x1b[B";
+    pub const right = "\x1b[C";
+    pub const left = "\x1b[D";
+    pub const end = "\x1b[F";
+    pub const ctrlC = "\x03";
+    pub const ctrlF = "\x06";
+    pub const altRight = "\x1b[1;3C";
+    pub const ctrlSpace = "\x00";
+};
+
+const Drain = struct {
+    pipe: HANDLE,
+    text: std.ArrayList(u8) = .empty,
+
+    fn run(self: *Drain) void {
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            var got: DWORD = 0;
+            if (ReadFile(self.pipe, &buf, buf.len, &got, null) == 0 or got == 0) break;
+            self.text.appendSlice(a, buf[0..got]) catch unreachable;
+        }
+    }
+};
+
+pub const Typed = struct {
+    screen: []u8, // everything drawn, escape sequences removed
+    timedOut: bool,
+};
+
+// Type each piece at an interactive zap, with a pause after each so that it
+// is handled before the next arrives; then `exit`. A piece is text or one of
+// the `key` constants.
+pub fn typeAt(zap: *Zap, pieces: []const []const u8) Typed {
+    var inRead: HANDLE = null;
+    var inWrite: HANDLE = null;
+    var outRead: HANDLE = null;
+    var outWrite: HANDLE = null;
+    if (CreatePipe(&inRead, &inWrite, null, 0) == 0 or CreatePipe(&outRead, &outWrite, null, 0) == 0) @panic("cannot create pipes");
+    var pc: HANDLE = null;
+    if (CreatePseudoConsole(.{ .x = 200, .y = 50 }, inRead, outWrite, 0, &pc) < 0) @panic("cannot create a pseudo-console");
+    _ = CloseHandle(inRead);
+    _ = CloseHandle(outWrite);
+
+    var size: usize = 0;
+    _ = InitializeProcThreadAttributeList(null, 1, 0, &size);
+    const list = a.alloc(u8, size) catch unreachable;
+    if (InitializeProcThreadAttributeList(list.ptr, 1, 0, &size) == 0) @panic("attribute list");
+    // 0x20016: attach the new process to this pseudo-console
+    if (UpdateProcThreadAttribute(list.ptr, 0, 0x20016, pc, @sizeOf(HANDLE), null, null) == 0) @panic("attribute");
+
+    var cmd: std.ArrayList(u8) = .empty;
+    appendArg(&cmd, zap.exe);
+    const job = CreateJobObjectW(null, null);
+    var limits = std.mem.zeroes(JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+    limits.BasicLimitInformation.LimitFlags = 0x2000; // kill on job close
+    _ = SetInformationJobObject(job, 9, &limits, @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+
+    var si = STARTUPINFOEXW{ .info = .{ .cb = @sizeOf(STARTUPINFOEXW) }, .attrs = list.ptr };
+    var pi: PROCESS_INFORMATION = undefined;
+    // 0x80000: the startup info carries an attribute list
+    if (CreateProcessW(null, w(cmd.items).ptr, null, null, 0, CREATE_SUSPENDED | 0x80000, null, w(zap.cwd).ptr, &si.info, &pi) == 0) {
+        print("cannot start zap in a terminal (error {d})\n", .{GetLastError()});
+        @panic("cannot start zap");
+    }
+    _ = AssignProcessToJobObject(job, pi.hProcess);
+    _ = ResumeThread(pi.hThread);
+    _ = CloseHandle(pi.hThread);
+
+    var drain = Drain{ .pipe = outRead };
+    const reader = std.Thread.spawn(.{}, Drain.run, .{&drain}) catch @panic("cannot start a thread");
+
+    sleep(1500); // let it start and draw its first prompt
+    for (pieces) |p| {
+        var n: DWORD = 0;
+        _ = WriteFile(inWrite, p.ptr, @intCast(p.len), &n, null);
+        sleep(250);
+    }
+    var n: DWORD = 0;
+    _ = WriteFile(inWrite, "exit\r", 5, &n, null);
+
+    const timedOut = WaitForSingleObject(pi.hProcess, defaultTimeoutMs) == WAIT_TIMEOUT;
+    _ = TerminateJobObject(job, 99);
+    _ = WaitForSingleObject(pi.hProcess, 5000);
+    _ = CloseHandle(pi.hProcess);
+    _ = CloseHandle(job);
+    _ = CloseHandle(inWrite);
+    ClosePseudoConsole(pc); // ends the output stream, and so the reader
+    reader.join();
+    _ = CloseHandle(outRead);
+    return .{ .screen = stripEscapes(drain.text.items), .timedOut = timedOut };
+}
+
+// drop CSI (ESC [ ... letter) and OSC (ESC ] ... BEL or ESC \) sequences and CRs
+fn stripEscapes(raw: []const u8) []u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        if (c == 0x1b and i + 1 < raw.len and raw[i + 1] == '[') {
+            i += 2;
+            while (i < raw.len and !(raw[i] >= 0x40 and raw[i] <= 0x7e)) i += 1;
+            i += 1;
+        } else if (c == 0x1b and i + 1 < raw.len and raw[i + 1] == ']') {
+            i += 2;
+            while (i < raw.len and raw[i] != 0x07 and !(raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '\\')) i += 1;
+            i += if (i < raw.len and raw[i] == 0x1b) 2 else 1;
+        } else if (c == 0x1b) {
+            i += 2;
+        } else {
+            if (c != '\r') out.append(a, c) catch unreachable;
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(a) catch unreachable;
+}
+
 pub const defaultTimeoutMs: u32 = 20_000;
 
 // --- checks ------------------------------------------------------------------------
