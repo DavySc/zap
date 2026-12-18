@@ -1,0 +1,17 @@
+name: ci
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # the toolchain from PyPI: the exact version this repo builds with
+      - name: Install Zig
+        run: pip install ziglang==0.17.1
+      - name: Build
+        run: python -m ziglang build
