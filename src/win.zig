@@ -643,6 +643,64 @@ pub fn codePoints(s: []const u8) usize {
     return n;
 }
 
+// --- abbr
+
+// What a file looks like from outside: when it was last written and how long
+// it is. A cheap way to see that someone replaced it, without opening it.
+pub const FileStamp = struct { time: u64, size: u64 };
+
+const WIN32_FILE_ATTRIBUTE_DATA = extern struct {
+    attrs: DWORD,
+    created: FILETIME,
+    accessed: FILETIME,
+    written: FILETIME,
+    sizeHigh: DWORD,
+    sizeLow: DWORD,
+};
+extern "kernel32" fn GetFileAttributesExW(path: [*:0]const u16, level: DWORD, data: *WIN32_FILE_ATTRIBUTE_DATA) BOOL;
+
+// null when there is no such file (or it cannot be asked about)
+pub fn fileStamp(path: []const u8, alloc: std.mem.Allocator) ?FileStamp {
+    const w = utf8ToUtf16Z(path) catch return null;
+    defer alloc.free(w);
+    var data: WIN32_FILE_ATTRIBUTE_DATA = undefined;
+    if (GetFileAttributesExW(w.ptr, 0, &data) == 0) return null; // 0: GetFileExInfoStandard
+    if (data.attrs & FILE_ATTRIBUTE_DIRECTORY != 0) return null;
+    return .{
+        .time = (@as(u64, data.written.high) << 32) | data.written.low,
+        .size = (@as(u64, data.sizeHigh) << 32) | data.sizeLow,
+    };
+}
+
+// --- completer
+
+extern "kernel32" fn GetEnvironmentStringsW() ?[*]u16;
+extern "kernel32" fn FreeEnvironmentStringsW(block: [*]u16) BOOL;
+
+// The name of every environment variable, in the order Windows keeps them.
+// The list and the names are allocated with `alloc`.
+pub fn envNames(alloc: std.mem.Allocator) [][]u8 {
+    const block = GetEnvironmentStringsW() orelse return &.{};
+    defer _ = FreeEnvironmentStringsW(block);
+    // "NAME=value\0" one after the other, ended by an empty one
+    var names = alloc.alloc([]u8, 0) catch unreachable;
+    var i: usize = 0;
+    while (block[i] != 0) {
+        var end = i;
+        while (block[end] != 0) end += 1;
+        // cmd.exe keeps each drive's folder in a variable like "=C:": the
+        // name starts with the equals sign, and it is not for the user
+        if (std.mem.indexOfScalarPos(u16, block[i..end], 1, '=')) |eq| {
+            if (block[i] != '=') {
+                names = alloc.realloc(names, names.len + 1) catch unreachable;
+                names[names.len - 1] = utf16ToUtf8(block[i .. i + eq], alloc) catch unreachable;
+            }
+        }
+        i = end + 1;
+    }
+    return names;
+}
+
 // --- tests -------------------------------------------------------------------
 
 const testing = std.testing;
@@ -1096,6 +1154,31 @@ test "envVar: a long value comes back whole" {
     try testing.expect(setEnv("ZAP_TEST_WIN_LONG", &long, ta));
     defer _ = setEnv("ZAP_TEST_WIN_LONG", null, ta);
     try expectEnv("ZAP_TEST_WIN_LONG", &long);
+}
+
+test "envNames: every variable that is set, by name only" {
+    _ = setEnv("ZAP_TEST_WIN_NAMES_A", "one", ta);
+    _ = setEnv("ZAP_TEST_WIN_NAMES_B", "two=2", ta);
+    _ = setEnv("ZAP_TEST_WIN_NAMES_GONE", "x", ta);
+    _ = setEnv("ZAP_TEST_WIN_NAMES_GONE", null, ta);
+    defer _ = setEnv("ZAP_TEST_WIN_NAMES_A", null, ta);
+    defer _ = setEnv("ZAP_TEST_WIN_NAMES_B", null, ta);
+    const names = envNames(ta);
+    defer {
+        for (names) |n| ta.free(n);
+        ta.free(names);
+    }
+    var seenA: usize = 0;
+    var seenB: usize = 0;
+    for (names) |n| {
+        try testing.expect(n.len != 0);
+        try testing.expect(n[0] != '=');
+        try testing.expect(!std.mem.eql(u8, n, "ZAP_TEST_WIN_NAMES_GONE"));
+        if (std.mem.eql(u8, n, "ZAP_TEST_WIN_NAMES_A")) seenA += 1;
+        if (std.mem.eql(u8, n, "ZAP_TEST_WIN_NAMES_B")) seenB += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), seenA);
+    try testing.expectEqual(@as(usize, 1), seenB);
 }
 
 test "envVar: what Windows always provides" {

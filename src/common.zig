@@ -60,6 +60,16 @@ pub fn zdbFile() []const u8 {
     return S.value.?;
 }
 
+// the abbreviations (see abbr.zig)
+pub fn abbrFile() []const u8 {
+    if (testConfigDir) |dir| return concat(&.{ dir, "\\abbr.txt" });
+    const S = struct {
+        var value: ?[]u8 = null;
+    };
+    if (S.value == null) S.value = std.fmt.allocPrint(a, "{s}\\abbr.txt", .{configDir()}) catch unreachable;
+    return S.value.?;
+}
+
 // --- output sink: a handle plus a "may use color" flag ------------------------
 
 pub const Sink = struct {
@@ -344,6 +354,19 @@ test "testConfigDir: when set, the config folder and both files live in it" {
     const db2 = zdbFile();
     defer a.free(db2);
     try testing.expectEqualStrings("Y:\\other\\dirs.db", db2);
+}
+
+test "abbrFile: abbr.txt in the config folder, and in testConfigDir when that is set" {
+    const before = testConfigDir;
+    defer testConfigDir = before;
+    testConfigDir = "X:\\sandbox dir";
+    const one = abbrFile();
+    defer a.free(one);
+    try testing.expectEqualStrings("X:\\sandbox dir\\abbr.txt", one);
+    testConfigDir = "Y:\\other";
+    const two = abbrFile();
+    defer a.free(two);
+    try testing.expectEqualStrings("Y:\\other\\abbr.txt", two);
 }
 
 test "Sink.fromHandle: never counts as a console" {

@@ -1,99 +1,15 @@
-// zap-zig — a small custom shell: entry point, REPL loop, syntax highlighting
+// zap-zig — a small custom shell: entry point, REPL loop
 const std = @import("std");
 const win = @import("win.zig");
 const common = @import("common.zig");
 const replxx = @import("replxx.zig");
 const prompt_mod = @import("prompt.zig");
-const builtins = @import("builtins.zig");
 const exec = @import("exec.zig");
 const completer = @import("completer.zig");
+const highlight = @import("highlight.zig");
 const zodb = @import("zodb.zig");
 
 const Sink = common.Sink;
-
-// colorize as you type: builtins green, known commands cyan, unknown bright red,
-// operators magenta, quoted strings brown.
-fn highlight(input: [*:0]const u8, colors: [*]c_int, size: c_int, userData: ?*anyopaque) callconv(.c) void {
-    _ = userData;
-    const line = std.mem.span(input);
-    const n: usize = @intCast(size);
-    if (n != win.codePoints(line)) return;
-
-    const State = struct {
-        colors: [*]c_int,
-        n: usize,
-        inDq: bool = false,
-        inSq: bool = false,
-        inWord: bool = false,
-        firstWord: bool = true,
-        wordBegin: usize = 0,
-        word: common.List(u8) = .{},
-
-        fn closeWord(self: *@This(), cp: usize) void {
-            if (!self.inWord) return;
-            self.inWord = false;
-            if (self.firstWord) {
-                self.firstWord = false;
-                var col: c_int = replxx.COLOR_CYAN;
-                const w = self.word.slice();
-                if (builtins.isBuiltin(w)) {
-                    col = replxx.COLOR_GREEN;
-                } else if (exec.resolveCommand(w).len == 0) {
-                    col = replxx.COLOR_BRIGHTRED;
-                }
-                var i = self.wordBegin;
-                while (i < cp and i < self.n) : (i += 1) self.colors[i] = col;
-            }
-            self.word = .{};
-        }
-    };
-    var st = State{ .colors = colors, .n = n };
-
-    var cp: usize = 0;
-    var i: usize = 0;
-    while (i < line.len) {
-        const b = line[i];
-        i += 1;
-        if ((b & 0xC0) == 0x80) continue; // UTF-8 continuation shares its lead's color slot
-        const c = b;
-        const quoted = st.inDq or st.inSq;
-        if (!quoted and (c == '"' or c == '\'')) {
-            st.closeWord(cp);
-            if (c == '"') {
-                st.inDq = true;
-            } else {
-                st.inSq = true;
-            }
-            st.colors[cp] = replxx.COLOR_BROWN;
-        } else if (quoted) {
-            if ((st.inDq and c == '"') or (st.inSq and c == '\'')) {
-                st.inDq = false;
-                st.inSq = false;
-                st.colors[cp] = replxx.COLOR_BROWN;
-            } else {
-                st.colors[cp] = replxx.COLOR_BROWN;
-                if (!st.inWord) {
-                    st.inWord = true;
-                    st.wordBegin = cp; // keep coloring the quote run
-                }
-            }
-        } else if (c == '|' or c == '<' or c == '>') {
-            st.closeWord(cp);
-            st.colors[cp] = replxx.COLOR_MAGENTA;
-        } else if (c == ' ' or c == '\t') {
-            st.closeWord(cp);
-        } else {
-            if (!st.inWord) {
-                st.inWord = true;
-                st.wordBegin = cp;
-                st.word = .{};
-            }
-            st.word.append(c);
-        }
-        cp += 1;
-    }
-    st.closeWord(cp);
-}
 
 // returns exit code; sets exitRequested when the user asked to leave
 fn runCommandLine(line: []const u8, exitRequested: *bool) i32 {
@@ -228,7 +144,7 @@ fn runInteractive() i32 {
     _ = replxx.replxx_history_load(rx, historyPath.ptr);
     replxx.replxx_set_max_history_size(rx, 5000);
     replxx.replxx_set_completion_callback(rx, completer.completionCb, null);
-    replxx.replxx_set_highlighter_callback(rx, highlight, null);
+    replxx.replxx_set_highlighter_callback(rx, highlight.callback, null);
     replxx.replxx_set_word_break_characters(rx, " \t|<>'\"");
 
     var arena = std.heap.ArenaAllocator.init(common.a);
@@ -261,123 +177,6 @@ fn runInteractive() i32 {
 
 const testing = std.testing;
 const testing_helpers = @import("testing/testing.zig");
-
-// --- highlight
-
-const none: c_int = -1; // a slot the highlighter did not touch
-const G = replxx.COLOR_GREEN;
-const R = replxx.COLOR_BRIGHTRED;
-const B = replxx.COLOR_BROWN;
-const M = replxx.COLOR_MAGENTA;
-const C = replxx.COLOR_CYAN;
-
-fn expectColors(line: [:0]const u8, want: []const c_int) !void {
-    var buf: [128]c_int = @splat(none);
-    try testing.expectEqual(win.codePoints(line), want.len); // one colour per code point
-    highlight(line.ptr, &buf, @intCast(want.len), null);
-    try testing.expectEqualSlices(c_int, want, buf[0..want.len]);
-    try testing.expectEqual(none, buf[want.len]); // nothing past the end
-}
-
-test "highlight: a builtin as the first word is green, in any case" {
-    try expectColors("cd", &.{ G, G });
-    try expectColors("echo hi", &.{ G, G, G, G, none, none, none });
-    try expectColors("ECHO", &.{ G, G, G, G });
-    try expectColors("  ls\t-la", &.{ none, none, G, G, none, none, none, none });
-    for ([_][:0]const u8{ "z", "pwd", "clear", "help" }) |name| {
-        var buf: [8]c_int = @splat(none);
-        highlight(name.ptr, &buf, @intCast(name.len), null);
-        for (buf[0..name.len]) |col| try testing.expectEqual(G, col);
-    }
-}
-
-test "highlight: a first word that is no command is bright red" {
-    try expectColors("zap-no-such", &.{ R, R, R, R, R, R, R, R, R, R, R });
-    try expectColors("zznope arg", &.{ R, R, R, R, R, R, none, none, none, none });
-    try expectColors("ec", &.{ R, R }); // not yet a builtin
-    try expectColors("cdx", &.{ R, R, R });
-    // exit is handled by the shell, but neither a builtin nor a program
-    try expectColors("exit", &.{ R, R, R, R });
-}
-
-test "highlight: only the first word of the line is looked up" {
-    try expectColors("echo cd zznope", &.{ G, G, G, G, none, none, none, none, none, none, none, none, none, none });
-    // also after a pipe: the second command keeps the default colour
-    try expectColors("ls | cd", &.{ G, G, none, M, none, none, none });
-    try expectColors("ls|zznope", &.{ G, G, M, none, none, none, none, none, none });
-}
-
-test "highlight: operators are magenta" {
-    try expectColors("ls | ls", &.{ G, G, none, M, none, none, none });
-    try expectColors("ls<a>b", &.{ G, G, M, none, M, none });
-    try expectColors("ls >> f", &.{ G, G, none, M, M, none, none });
-    try expectColors("|", &.{M});
-    try expectColors("> f", &.{ M, none, R }); // "f" is the first word seen
-}
-
-test "highlight: quotes and what is inside them are brown" {
-    try expectColors("ls \"a b\"", &.{ G, G, none, B, B, B, B, B });
-    try expectColors("ls 'a b'", &.{ G, G, none, B, B, B, B, B });
-    try expectColors("ls \"a", &.{ G, G, none, B, B }); // not closed yet
-    try expectColors("ls \"\" x", &.{ G, G, none, B, B, none, none });
-    // operators and the other kind of quote are text inside quotes
-    try expectColors("ls \"|<>'\" |", &.{ G, G, none, B, B, B, B, B, B, none, M });
-    try expectColors("ls '\"' x", &.{ G, G, none, B, B, B, none, none });
-    // a quoted part in the middle of a word
-    try expectColors("ls a\"b\"c", &.{ G, G, none, none, B, B, B, none });
-}
-
-test "highlight: a quote ends the first word" {
-    // the bare part is looked up alone: "ec" is not a command
-    try expectColors("ec\"\"", &.{ R, R, B, B });
-    try expectColors("cd\"x", &.{ G, G, B, B });
-}
-
-test "highlight: a quoted first word keeps the quote colour" {
-    // Today the text inside the quotes and the closing quote turn bright red:
-    // closeWord looks up an empty name, since quoted characters are not
-    // collected into the word. Brown throughout (or the command's own colour)
-    // would be right; bright red says "no such command" for one that exists.
-    if (true) return error.SkipZigTest;
-    try expectColors("\"cd\" x", &.{ B, B, B, B, none, none });
-    try expectColors("'echo'", &.{ B, B, B, B, B, B });
-}
-
-test "highlight: colours are indexed by code point, not by byte" {
-    try expectColors("ls \xc3\xa9|x", &.{ G, G, none, none, M, none });
-    try expectColors("ls \xe6\x97\xa5\xe6\x9c\xac > \xf0\x9f\x9a\x80", &.{ G, G, none, none, none, none, M, none, none });
-    try expectColors("ls '\xc3\xa9t\xc3\xa9' |", &.{ G, G, none, B, B, B, B, B, none, M });
-    // a non-ASCII first word is coloured over its code points
-    try expectColors("\xc3\xa9\xc3\xa9 |", &.{ R, R, none, M });
-}
-
-test "highlight: an empty line or a blank one sets nothing" {
-    try expectColors("", &.{});
-    try expectColors("   ", &.{ none, none, none });
-}
-
-test "highlight: a size that is not the line's code point count leaves the colours alone" {
-    var buf: [16]c_int = @splat(none);
-    const untouched: [16]c_int = @splat(none);
-    highlight("cd | ls", &buf, 6, null);
-    try testing.expectEqualSlices(c_int, &untouched, &buf);
-    highlight("cd | ls", &buf, 8, null);
-    try testing.expectEqualSlices(c_int, &untouched, &buf);
-    highlight("cd | ls", &buf, 0, null);
-    try testing.expectEqualSlices(c_int, &untouched, &buf);
-    // the byte length of a non-ASCII line is not its size
-    highlight("ls \xc3\xa9|", &buf, 6, null);
-    try testing.expectEqualSlices(c_int, &untouched, &buf);
-    highlight("", &buf, 1, null);
-    try testing.expectEqualSlices(c_int, &untouched, &buf);
-}
-
-test "highlight: a program found on PATH is cyan" {
-    if (!testing_helpers.onWindows) return error.SkipZigTest;
-    try expectColors("cmd /c x", &.{ C, C, C, none, none, none, none, none });
-    try expectColors("cmd.exe", &.{ C, C, C, C, C, C, C });
-    try expectColors("CMD|x", &.{ C, C, C, M, none });
-}
 
 // --- exitRequest
 

@@ -14,5 +14,7 @@ test {
     _ = @import("abbr.zig");
     _ = @import("prompt.zig");
     _ = @import("completer.zig");
+    _ = @import("suggest.zig");
+    _ = @import("highlight.zig");
     _ = @import("main.zig");
 }

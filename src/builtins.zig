@@ -3,6 +3,7 @@ const std = @import("std");
 const win = @import("win.zig");
 const common = @import("common.zig");
 const zodb = @import("zodb.zig");
+const abbr = @import("abbr.zig");
 
 const Sink = common.Sink;
 
@@ -200,7 +201,7 @@ fn doLs(argv: []const []const u8, sink: Sink) i32 {
 const helpText =
     \\zap (zig) — a small fast shell
     \\
-    \\builtins: cd [-]  z [query]  ls [-a]  echo  pwd  clear  exit [code]  help
+    \\builtins: cd [-]  z [query]  ls [-a]  echo  pwd  clear  abbr [name text]  exit [code]  help
     \\operators: |  <  >  >>
     \\keys: Tab complete  Ctrl-R history search  Ctrl-C cancel line
     \\vars: %NAME% expands from the environment
@@ -221,20 +222,20 @@ fn echoText(args: []const []const u8) []u8 {
 }
 
 pub fn isBuiltin(name: []const u8) bool {
-    const names = [_][]const u8{ "cd", "z", "ls", "echo", "pwd", "clear", "help" };
+    const names = [_][]const u8{ "cd", "z", "ls", "echo", "pwd", "clear", "abbr", "help" };
     for (names) |n| {
         if (common.ciEql(name, n)) return true;
     }
     return false;
 }
 
-// builtins that change the shell (folder, z database) rather than just print
+// builtins that change the shell (folder, z database, abbreviations) rather than just print
 pub fn changesState(name: []const u8) bool {
-    return common.ciEql(name, "cd") or common.ciEql(name, "z");
+    return common.ciEql(name, "cd") or common.ciEql(name, "z") or common.ciEql(name, "abbr");
 }
 
 pub fn builtinNames() []const []const u8 {
-    return &[_][]const u8{ "cd", "z", "ls", "echo", "pwd", "clear", "exit", "help" };
+    return &[_][]const u8{ "cd", "z", "ls", "echo", "pwd", "clear", "abbr", "exit", "help" };
 }
 
 pub fn runBuiltin(argv: []const []const u8, sink: Sink) i32 {
@@ -254,6 +255,7 @@ pub fn runBuiltin(argv: []const []const u8, sink: Sink) i32 {
         sink.write(clearScreen);
         return 0;
     }
+    if (common.ciEql(name, "abbr")) return abbr.run(argv, sink);
     if (common.ciEql(name, "help")) {
         sink.write(helpText);
         return 0;
@@ -270,8 +272,8 @@ const testing_helpers = @import("testing/testing.zig");
 
 // --- the list of builtins
 
-test "isBuiltin: the seven commands runBuiltin handles, whatever their case" {
-    const yes = [_][]const u8{ "cd", "z", "ls", "echo", "pwd", "clear", "help", "CD", "Z", "Ls", "ECHO", "Pwd", "cLeAr", "HELP" };
+test "isBuiltin: the eight commands runBuiltin handles, whatever their case" {
+    const yes = [_][]const u8{ "cd", "z", "ls", "echo", "pwd", "clear", "abbr", "help", "ABBR", "CD", "Z", "Ls", "ECHO", "Pwd", "cLeAr", "HELP" };
     for (yes) |name| try testing.expect(isBuiltin(name));
 }
 
@@ -291,7 +293,7 @@ test "isBuiltin: exit is not one - main handles it before any builtin runs" {
 
 test "builtinNames: what completion offers - the builtins plus exit, lower case, no doubles" {
     const names = builtinNames();
-    const want = [_][]const u8{ "cd", "z", "ls", "echo", "pwd", "clear", "exit", "help" };
+    const want = [_][]const u8{ "cd", "z", "ls", "echo", "pwd", "clear", "abbr", "exit", "help" };
     try testing.expectEqual(want.len, names.len);
     for (want, names) |w, n| try testing.expectEqualStrings(w, n);
 }
@@ -304,9 +306,9 @@ test "builtinNames and isBuiltin agree, exit apart" {
         try testing.expect(isBuiltin(name));
         builtinCount += 1;
     }
-    try testing.expectEqual(@as(usize, 7), builtinCount);
+    try testing.expectEqual(@as(usize, 8), builtinCount);
     // and help names every one of them, exit included
-    const line = "builtins: cd [-]  z [query]  ls [-a]  echo  pwd  clear  exit [code]  help\n";
+    const line = "builtins: cd [-]  z [query]  ls [-a]  echo  pwd  clear  abbr [name text]  exit [code]  help\n";
     try testing.expect(std.mem.indexOf(u8, helpText, line) != null);
     for (builtinNames()) |name| {
         try testing.expect(std.mem.indexOf(u8, line, common.concat(&.{ " ", name, " " })) != null or
@@ -314,9 +316,11 @@ test "builtinNames and isBuiltin agree, exit apart" {
     }
 }
 
-test "changesState: cd and z only, whatever their case" {
+test "changesState: cd, z and abbr only, whatever their case" {
     try testing.expect(changesState("cd"));
     try testing.expect(changesState("z"));
+    try testing.expect(changesState("abbr"));
+    try testing.expect(changesState("Abbr"));
     try testing.expect(changesState("CD"));
     try testing.expect(changesState("Cd"));
     try testing.expect(changesState("Z"));
@@ -331,7 +335,7 @@ test "changesState: only ever true for a builtin" {
         try testing.expect(isBuiltin(name));
         changing += 1;
     }
-    try testing.expectEqual(@as(usize, 2), changing);
+    try testing.expectEqual(@as(usize, 3), changing);
 }
 
 // --- ls: names
@@ -504,7 +508,7 @@ test "echoText: arguments are printed as they are - blanks, empty ones, options,
 test "helpText: the whole text" {
     try testing.expectEqualStrings("zap (zig) \xE2\x80\x94 a small fast shell\n" ++
         "\n" ++
-        "builtins: cd [-]  z [query]  ls [-a]  echo  pwd  clear  exit [code]  help\n" ++
+        "builtins: cd [-]  z [query]  ls [-a]  echo  pwd  clear  abbr [name text]  exit [code]  help\n" ++
         "operators: |  <  >  >>\n" ++
         "keys: Tab complete  Ctrl-R history search  Ctrl-C cancel line\n" ++
         "vars: %NAME% expands from the environment\n", helpText);

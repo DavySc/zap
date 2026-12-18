@@ -20,6 +20,10 @@ pub const COLOR_BRIGHTMAGENTA: c_int = 13;
 pub const COLOR_BRIGHTCYAN: c_int = 14;
 pub const COLOR_WHITE: c_int = 15;
 pub const COLOR_DEFAULT: c_int = 1 << 16;
+// attribute bits a colour may carry (color::BOLD and color::UNDERLINE in
+// replxx's util.hxx; replxx_color_bold/_underline only OR them in)
+pub const BOLD: c_int = 1 << 17;
+pub const UNDERLINE: c_int = 1 << 18;
 
 pub const HighlighterFn = *const fn (input: [*:0]const u8, colors: [*]c_int, size: c_int, userData: ?*anyopaque) callconv(.c) void;
 pub const CompletionFn = *const fn (input: [*:0]const u8, completions: *Completions, contextLen: *c_int, userData: ?*anyopaque) callconv(.c) void;

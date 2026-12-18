@@ -1,10 +1,12 @@
-// zap-zig — completion implementation: commands (first token) and paths (others)
+// zap-zig — tab completion, after fish: commands where a command is expected,
+// %VARIABLES%, and paths everywhere else; the best kind of match wins
 const std = @import("std");
 const replxx = @import("replxx.zig");
 const win = @import("win.zig");
 const common = @import("common.zig");
 const builtins = @import("builtins.zig");
 const exec = @import("exec.zig");
+const abbr = @import("abbr.zig");
 
 const List = common.List;
 const a = common.a;
@@ -14,9 +16,35 @@ fn ciPrefix(prefix: []const u8, s: []const u8) bool {
     return std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix);
 }
 
-// arena for strings handed to replxx: replxx copies them immediately, so this
-// resets safely at the start of every callback
+// How well a name answers what was typed, 0 the best: it starts with it, it
+// starts with it in another case, it contains it in any case. Only the best
+// tier that has any match is offered, so "doc" finds "My Documents" as long as
+// nothing starts with "doc".
+const worstTier: u8 = 2;
+
+fn matchTier(typed: []const u8, name: []const u8) ?u8 {
+    if (std.mem.startsWith(u8, name, typed)) return 0;
+    if (ciPrefix(typed, name)) return 1;
+    if (std.ascii.findIgnoreCase(name, typed) != null) return 2;
+    return null;
+}
+
+// arena for everything a callback hands out: replxx copies its strings
+// immediately, so this resets safely at the start of every callback
 var cbArena = std.heap.ArenaAllocator.init(a);
+
+// currentWord's own: it is asked on keystrokes that never reach a callback,
+// so in cbArena its answers would pile up, and resetting cbArena for it would
+// take a firstCandidate result away from under its caller
+var wordArena = std.heap.ArenaAllocator.init(a);
+
+fn arenaDupe(s: []const u8) []u8 {
+    return cbArena.allocator().dupe(u8, s) catch unreachable;
+}
+
+fn arenaConcat(parts: []const []const u8) []u8 {
+    return std.mem.concat(cbArena.allocator(), u8, parts) catch unreachable;
+}
 
 fn arenaDupZ(s: []const u8) [:0]u8 {
     const buf = cbArena.allocator().alloc(u8, s.len + 1) catch unreachable;
@@ -25,16 +53,148 @@ fn arenaDupZ(s: []const u8) [:0]u8 {
     return buf[0..s.len :0];
 }
 
+// --- what touches the system, so that the tests can stand in for it
+
+pub const Entry = struct { name: []u8, isDir: bool };
+
+pub const Sys = struct {
+    builtinNames: *const fn () []const []const u8,
+    abbrNames: *const fn () []const []const u8,
+    pathNames: *const fn () []const []const u8,
+    // every variable's name, allocated with `alloc`
+    envNames: *const fn (alloc: std.mem.Allocator) []const []const u8,
+    // appends what is in `dir` (never "." and ".."), names allocated with
+    // common.a; false, and nothing, when there is no such folder
+    listFolder: *const fn (dir: []const u8, out: *List(Entry)) bool,
+    // where a relative `dir` starts from, allocated with `alloc`
+    currentDir: *const fn (alloc: std.mem.Allocator) []const u8,
+};
+
+// A folder with more entries than this is cut off: listing runs on keystrokes.
+const maxListed: usize = 4096;
+
+fn pathNamesReal() []const []const u8 {
+    return exec.pathCommandNames(); // read from disk once per session
+}
+
+fn envNamesReal(alloc: std.mem.Allocator) []const []const u8 {
+    return win.envNames(alloc);
+}
+
+fn listFolderReal(dir: []const u8, out: *List(Entry)) bool {
+    if (dir.len == 0) return false;
+    const last = dir[dir.len - 1];
+    const pattern = common.concat(&.{ dir, if (last == '\\' or last == '/') "" else "\\", "*" });
+    defer a.free(pattern);
+    var it = win.FindIter.open(pattern, a) orelse return false;
+    defer it.close();
+    while (it.next()) |_| {
+        if (out.len == maxListed) break;
+        const name = it.name(a);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+            a.free(name);
+            continue;
+        }
+        out.append(.{ .name = name, .isDir = it.isDir() });
+    }
+    return true;
+}
+
+fn currentDirReal(alloc: std.mem.Allocator) []const u8 {
+    // the tests' kernel32 stand-in has no folders, so no current one either
+    if (@import("builtin").os.tag != .windows) return "";
+    return win.currentDir(alloc);
+}
+
+pub const realSys = Sys{
+    .builtinNames = builtins.builtinNames,
+    .abbrNames = abbr.names,
+    .pathNames = pathNamesReal,
+    .envNames = envNamesReal,
+    .listFolder = listFolderReal,
+    .currentDir = currentDirReal,
+};
+
+// The last folder listed. Typing a name asks for the same folder on every
+// keystroke; this reads it from disk once.
+var listed: List(Entry) = .{};
+var listedFolder: ?[]u8 = null; // "current folder|folder as asked for"
+var listedExists = false; // there is such a folder
+var lastLine: []u8 = &.{}; // what firstCandidate was last asked about
+
+// Forget the listed folder. Call before each prompt: a command may have
+// created or removed files, or changed the current folder.
+pub fn newPrompt() void {
+    for (listed.slice()) |e| a.free(e.name);
+    listed.len = 0;
+    if (listedFolder) |f| a.free(f);
+    listedFolder = null;
+    listedExists = false;
+}
+
+// also sets listedExists
+fn folderEntries(sys: *const Sys, dir: []const u8) []const Entry {
+    // | cannot be part of a path
+    const key = arenaConcat(&.{ sys.currentDir(cbArena.allocator()), "|", dir });
+    if (listedFolder) |f| {
+        if (std.mem.eql(u8, f, key)) return listed.slice();
+    }
+    newPrompt();
+    listedExists = sys.listFolder(dir, &listed);
+    listedFolder = a.dupe(u8, key) catch unreachable;
+    return listed.slice();
+}
+
+// --- candidates
+//
 // Candidates are collected first and quoted as one set: replxx extends the
 // word by what they have in common, so either all of them start with a quote
 // or none does. A set is quoted when the user opened a quote or when any
 // member would be split by the tokenizer. A folder is left open, so the next
 // Tab carries on inside it.
-const Candidate = struct { text: []const u8, isDir: bool };
+const Candidate = struct {
+    text: []const u8,
+    isDir: bool,
+    pathCmd: bool = false, // a program on PATH: its name is the same in any case
+};
 var found: List(Candidate) = .{};
+var bestTier: u8 = worstTier; // of what is in `found`
 
-fn addCandidate(text: []const u8, isDir: bool) void {
-    found.append(.{ .text = cbArena.allocator().dupe(u8, text) catch unreachable, .isDir = isDir });
+// `text` must stay valid until the callback is over; a worse tier than one
+// already seen is dropped, a better one drops what was seen
+fn offer(c: Candidate, tier: u8) void {
+    if (tier > bestTier) return;
+    if (tier < bestTier) {
+        found.len = 0;
+        bestTier = tier;
+    }
+    found.append(c);
+}
+
+fn candidateLess(_: void, x: Candidate, y: Candidate) bool {
+    const order = std.ascii.orderIgnoreCase(x.text, y.text);
+    if (order != .eq) return order == .lt;
+    if (x.pathCmd != y.pathCmd) return y.pathCmd;
+    return std.mem.lessThan(u8, x.text, y.text);
+}
+
+// Sorted without regard to case, each name once. A program on PATH is the
+// same command as a builtin or abbreviation of that name in any case; two
+// abbreviations that differ only in case are two abbreviations.
+fn sortAndDedupe() void {
+    const all = found.slice();
+    std.mem.sort(Candidate, all, {}, candidateLess);
+    var kept: usize = 0;
+    for (all) |c| {
+        if (kept != 0) {
+            const prev = all[kept - 1].text;
+            if (std.mem.eql(u8, prev, c.text)) continue;
+            if (c.pathCmd and std.ascii.eqlIgnoreCase(prev, c.text)) continue;
+        }
+        all[kept] = c;
+        kept += 1;
+    }
+    found.len = kept;
 }
 
 // the quote the whole set gets: 0 for none, else '"' or '\''
@@ -50,52 +210,86 @@ fn setQuote(cands: []const Candidate, openQuote: u8) u8 {
 // one candidate as it is offered, quoted with `q` (from setQuote)
 fn quotedText(c: Candidate, q: u8) []u8 {
     const quote: []const u8 = if (q == 0) "" else if (q == '"') "\"" else "'";
-    return common.concat(&.{ quote, c.text, if (c.isDir) "" else quote });
+    return arenaConcat(&.{ quote, c.text, if (c.isDir) "" else quote });
 }
 
-fn flushCandidates(completions: *replxx.Completions, openQuote: u8) void {
-    const q = setQuote(found.slice(), openQuote);
-    for (found.slice()) |c| {
-        const out = quotedText(c, q);
-        defer a.free(out);
-        replxx.replxx_add_completion(completions, arenaDupZ(out).ptr);
-    }
-    found.len = 0;
-}
-
-fn addMatches(prefix: []const u8, candidates: []const []const u8) void {
-    for (candidates) |c| {
-        if (ciPrefix(prefix, c)) addCandidate(c, false);
+fn addNames(typed: []const u8, names: []const []const u8, pathCmd: bool) void {
+    for (names) |name| {
+        if (matchTier(typed, name)) |tier| offer(.{ .text = name, .isDir = false, .pathCmd = pathCmd }, tier);
     }
 }
 
-fn addPathMatches(dirPart: []const u8, prefix: []const u8) void {
-    const Row = struct { name: []u8, isDir: bool };
-    var rows = List(Row){};
-    const listDir = if (dirPart.len == 0) "." else dirPart;
-    const pattern = common.concat(&.{ listDir, "\\*" });
-    var it = win.FindIter.open(pattern, a) orelse return;
-    while (it.next()) |_| {
-        const name = it.name(a);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        if (prefix.len != 0 and prefix[0] != '.' and name.len > 0 and name[0] == '.') continue;
-        if (!ciPrefix(prefix, name)) continue;
-        rows.append(.{ .name = name, .isDir = it.isDir() });
+fn addCommands(sys: *const Sys, typed: []const u8) void {
+    addNames(typed, sys.builtinNames(), false);
+    addNames(typed, sys.abbrNames(), false);
+    addNames(typed, sys.pathNames(), true);
+}
+
+// `typed` is what follows the opening %
+fn addEnvNames(sys: *const Sys, typed: []const u8) void {
+    for (sys.envNames(cbArena.allocator())) |name| {
+        const tier = matchTier(typed, name) orelse continue;
+        offer(.{ .text = arenaConcat(&.{ "%", name, "%" }), .isDir = false }, tier);
     }
-    it.close();
-    const S = struct {
-        fn less(_: void, x: Row, y: Row) bool {
-            return std.ascii.lessThanIgnoreCase(x.name, y.name);
+}
+
+// %NAME% replaced by its value, as exec does before it runs a line; an
+// unknown name stays as it is
+fn expandVars(s: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, s, '%') == null) return s;
+    var out = List(u8){};
+    defer if (out.items.len != 0) a.free(out.items);
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, s, pos, '%')) |pct| {
+        const end = std.mem.indexOfScalarPos(u8, s, pct + 1, '%') orelse break;
+        out.appendSlice(s[pos..pct]);
+        const value = if (end == pct + 1) null else win.envVar(s[pct + 1 .. end], cbArena.allocator());
+        if (value) |v| {
+            out.appendSlice(v);
+            pos = end + 1;
+        } else {
+            out.append('%');
+            pos = pct + 1;
         }
-    };
-    std.mem.sort(Row, rows.slice(), {}, S.less);
-    for (rows.slice()) |r| {
-        const suffix: []const u8 = if (r.isDir) "\\" else "";
-        const text = common.concat(&.{ dirPart, r.name, suffix });
-        defer a.free(text);
-        addCandidate(text, r.isDir);
+    }
+    out.appendSlice(s[pos..]);
+    return arenaDupe(out.slice());
+}
+
+// Set while firstCandidate works: it runs on every keystroke, so it must not
+// do what may take seconds.
+var asYouType = false;
+
+// "\\server\share": asking for a server that does not answer blocks until
+// Windows gives up on it. Tab may wait for that, typing may not.
+fn isNetworkPath(dir: []const u8) bool {
+    return dir.len >= 2 and (dir[0] == '\\' or dir[0] == '/') and (dir[1] == '\\' or dir[1] == '/');
+}
+
+// What is in the folder `dirPart` names (the current one when empty). The
+// folder part is kept as typed. As in fish, a name that starts with a dot is
+// offered only when the typed name starts with one.
+fn addPaths(sys: *const Sys, dirPart: []const u8, typed: []const u8, foldersOnly: bool) void {
+    const dir = if (dirPart.len == 0) "." else expandVars(dirPart);
+    if (asYouType and isNetworkPath(dir)) return;
+    const wantDot = typed.len != 0 and typed[0] == '.';
+    const entries = folderEntries(sys, dir);
+    // as in fish, "." and ".." are offered only for exactly that: "cd .."
+    // and Tab goes on with "..\"
+    if (listedExists and (std.mem.eql(u8, typed, ".") or std.mem.eql(u8, typed, ".."))) {
+        offer(.{ .text = arenaConcat(&.{ dirPart, typed, "\\" }), .isDir = true }, 0);
+    }
+    for (entries) |e| {
+        if (foldersOnly and !e.isDir) continue;
+        if (!wantDot and e.name.len != 0 and e.name[0] == '.') continue;
+        const tier = matchTier(typed, e.name) orelse continue;
+        if (tier > bestTier) continue;
+        const text = arenaConcat(&.{ dirPart, e.name, if (e.isDir) "\\" else "" });
+        offer(.{ .text = text, .isDir = e.isDir }, tier);
     }
 }
+
+// --- where in the line the cursor is
 
 // The word the cursor is in, found the way the tokenizer splits the line:
 // quotes group (and are not part of the word), `|` starts a new command.
@@ -107,75 +301,158 @@ pub const Word = struct {
     openQuote: u8, // the quote the word starts with, or 0
 };
 
-// null when the line ends outside a word; `text` lives in cbArena
-pub fn currentWord(line: []const u8) ?Word {
+const Kind = enum { command, target, argument };
+
+const Spot = struct {
+    word: ?Word, // null when the line ends outside a word
+    kind: Kind, // of the word, or of the one that would start here
+    command: []const u8, // the command an argument belongs to, "" if there is none yet
+};
+
+// `text` and `command` are allocated with `alloc`
+fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
     var word = List(u8){};
     defer if (word.items.len != 0) a.free(word.items);
     var wordStart: ?usize = null;
     var inQuote: u8 = 0;
-    var atCommand = true; // the next word names a command
-    var wordIsCommand = false;
+    var atCommand = true; // the next plain word names a command
+    var afterRedirect = false; // the next word is the file of a < or >
+    var kind: Kind = .command;
+    var command: []const u8 = "";
     for (line, 0..) |c, i| {
         if (inQuote != 0) {
             if (c == inQuote) inQuote = 0 else word.append(c);
             continue;
         }
         if (c == ' ' or c == '\t' or c == '|' or c == '<' or c == '>') {
+            if (wordStart != null and kind == .command) command = alloc.dupe(u8, word.slice()) catch unreachable;
             wordStart = null;
-            if (c == '|') atCommand = true;
+            if (c == '|') {
+                atCommand = true;
+                afterRedirect = false;
+                command = "";
+            }
+            if (c == '<' or c == '>') afterRedirect = true;
             continue;
         }
         if (wordStart == null) {
             wordStart = i;
             word.len = 0;
-            wordIsCommand = atCommand;
-            atCommand = false;
+            // a redirection's file does not use up the command position:
+            // "> out.txt echo hi" runs echo
+            kind = if (afterRedirect) .target else if (atCommand) .command else .argument;
+            afterRedirect = false;
+            if (kind == .command) atCommand = false;
         }
         if (c == '"' or c == '\'') inQuote = c else word.append(c);
     }
-    const start = wordStart orelse return null;
+    const start = wordStart orelse return .{
+        .word = null,
+        .kind = if (afterRedirect) .target else if (atCommand) .command else .argument,
+        .command = command,
+    };
     const first = line[start];
     return .{
-        .start = start,
-        // the whole word is replaced, its opening quote included
-        .contextLen = win.codePoints(line[start..]),
-        .text = cbArena.allocator().dupe(u8, word.slice()) catch unreachable,
-        .isCommand = wordIsCommand,
-        .openQuote = if (first == '"' or first == '\'') first else 0,
+        .word = .{
+            .start = start,
+            // the whole word is replaced, its opening quote included
+            .contextLen = win.codePoints(line[start..]),
+            .text = alloc.dupe(u8, word.slice()) catch unreachable,
+            .isCommand = kind == .command,
+            .openQuote = if (first == '"' or first == '\'') first else 0,
+        },
+        .kind = kind,
+        .command = command,
     };
 }
 
-// Fills `found` with what the word under the cursor could become, unquoted:
-// commands for a command name without a folder in it, paths for anything
-// else. null when the line ends outside a word.
-fn collect(line: []const u8) ?Word {
+// null when the line ends outside a word; `text` is valid until the next
+// call of currentWord, so `line` must not be the `text` of the one before
+pub fn currentWord(line: []const u8) ?Word {
+    _ = wordArena.reset(.retain_capacity);
+    return scan(wordArena.allocator(), line).word;
+}
+
+// Fills `found` with what the word under the cursor could become, unquoted
+// and in the order offered. Outside a word the result is an empty word at the
+// end of the line: there an argument lists its folder.
+fn collect(sys: *const Sys, line: []const u8) Word {
     found.len = 0;
-    const w = currentWord(line) orelse return null;
+    bestTier = worstTier;
+    const spot = scan(cbArena.allocator(), line);
+    const w = spot.word orelse Word{
+        .start = line.len,
+        .contextLen = 0,
+        .text = "",
+        .isCommand = spot.kind == .command,
+        .openQuote = 0,
+    };
     const text = w.text;
-    if (text.len == 0) return w;
 
-    if (w.isCommand and std.mem.indexOfAny(u8, text, "/\\") == null) {
-        addMatches(text, builtins.builtinNames());
-        addMatches(text, exec.pathCommandNames());
-        return w;
-    }
-
-    // path completion: split into directory part + prefix
-    if (std.mem.lastIndexOfAny(u8, text, "/\\")) |sep| {
-        addPathMatches(text[0 .. sep + 1], text[sep + 1 ..]);
+    if (text.len != 0 and text[0] == '%' and std.mem.indexOfAny(u8, text[1..], "%/\\") == null) {
+        addEnvNames(sys, text[1..]);
+    } else if (spot.kind == .command and std.mem.indexOfAny(u8, text, "/\\") == null) {
+        // an empty command word would offer every command there is
+        if (text.len != 0) addCommands(sys, text);
     } else {
-        addPathMatches("", text);
+        const foldersOnly = spot.kind == .argument and
+            (common.ciEql(spot.command, "cd") or common.ciEql(spot.command, "z"));
+        const split = if (std.mem.lastIndexOfAny(u8, text, "/\\")) |sep| sep + 1 else 0;
+        addPaths(sys, text[0..split], text[split..], foldersOnly);
     }
+    sortAndDedupe();
     return w;
+}
+
+fn commonPrefixLen(cands: []const Candidate) usize {
+    var n = cands[0].text.len;
+    for (cands[1..]) |c| n = @min(n, std.mem.findDiff(u8, cands[0].text, c.text) orelse c.text.len);
+    return n;
+}
+
+fn firstCandidateWith(sys: *const Sys, line: []const u8) ?[]const u8 {
+    // the same word, typed further, sees the same folder; anything else (a
+    // new line, a deleted character) looks again
+    if (!std.mem.startsWith(u8, line, lastLine) or lastLine.len == 0) newPrompt();
+    const copy = a.dupe(u8, line) catch unreachable;
+    a.free(lastLine);
+    lastLine = copy;
+
+    // from here on the copy: `line` may be an earlier result of this very
+    // function, which the reset takes away
+    _ = cbArena.reset(.retain_capacity);
+    asYouType = true;
+    defer asYouType = false;
+    const w = collect(sys, copy);
+    const cands = found.slice();
+    if (cands.len == 0) return null;
+    if (cands.len > 1 and commonPrefixLen(cands) <= w.text.len) return null;
+    return arenaConcat(&.{ copy[0..w.start], quotedText(cands[0], setQuote(cands, w.openQuote)) });
+}
+
+// The whole line as it would be after accepting the first candidate, when
+// Tab would not have to ask: there is one candidate, or all of them go on
+// the same way from what is typed. For the autosuggestion; the result need
+// not start with `line` (another case, a quote added). Valid until the next
+// call into this file.
+pub fn firstCandidate(line: []const u8) ?[]const u8 {
+    return firstCandidateWith(&realSys, line);
+}
+
+// what Tab offers, in `found`
+fn tabCandidates(sys: *const Sys, line: []const u8) Word {
+    _ = cbArena.reset(.retain_capacity);
+    newPrompt(); // Tab is asked for: always look at the disk
+    return collect(sys, line);
 }
 
 pub fn completionCb(input: [*:0]const u8, completions: *replxx.Completions, contextLen: *c_int, userData: ?*anyopaque) callconv(.c) void {
     _ = userData;
-    _ = cbArena.reset(.retain_capacity);
-    contextLen.* = 0;
-    const w = collect(std.mem.span(input)) orelse return;
+    const w = tabCandidates(&realSys, std.mem.span(input));
     contextLen.* = @intCast(w.contextLen);
-    flushCandidates(completions, w.openQuote);
+    const q = setQuote(found.slice(), w.openQuote);
+    for (found.slice()) |c| replxx.replxx_add_completion(completions, arenaDupZ(quotedText(c, q)).ptr);
+    found.len = 0;
 }
 
 // --- tests -------------------------------------------------------------------
@@ -299,11 +576,13 @@ test "currentWord: a redirection target is an argument" {
 }
 
 test "currentWord: a redirection before the command does not use up the command position" {
-    // parseLine accepts "> out.txt echo hi"; today the target is taken for the
-    // command and the command for an argument
-    if (true) return error.SkipZigTest;
+    // parseLine accepts "> out.txt echo hi"
     try expectWord("> ou", 2, 2, "ou", false, 0);
     try expectWord("> out.txt ec", 10, 2, "ec", true, 0);
+    try expectWord(">out.txt ec", 9, 2, "ec", true, 0);
+    try expectWord("< in.txt sort > out.txt so", 24, 2, "so", false, 0);
+    try expectWord("a | > out.txt ec", 14, 2, "ec", true, 0);
+    try expectWord("> out.txt echo hi", 15, 2, "hi", false, 0);
 }
 
 test "currentWord: inside an open double quote, blanks and operators belong to the word" {
@@ -390,30 +669,589 @@ test "setQuote: an apostrophe in any name turns single quotes into double quotes
     try expectOffered(&.{ file("it's"), file("its") }, 0, '"', &.{ "\"it's\"", "\"its\"" });
 }
 
-// --- addMatches
+// --- a stand-in system: the real builtins, and a small made-up machine
 
-test "addMatches: names that start with the prefix, in the order given, never as folders" {
+const FakeEntry = struct { name: []const u8, isDir: bool = false };
+const FakeFolder = struct { path: []const u8, entries: []const FakeEntry };
+
+const fakeTop = [_]FakeEntry{
+    .{ .name = "src", .isDir = true },
+    .{ .name = "notes.txt" },
+    .{ .name = ".gitignore" },
+    .{ .name = "README.md" },
+    .{ .name = "My Documents", .isDir = true },
+    .{ .name = "build.zig" },
+    .{ .name = ".git", .isDir = true },
+    .{ .name = "readme.txt" },
+    .{ .name = "Scripts", .isDir = true },
+    .{ .name = "old-docs.txt" },
+};
+const fakeSrc = [_]FakeEntry{ .{ .name = "win.zig" }, .{ .name = "testing", .isDir = true }, .{ .name = "main.zig" } };
+const fakeDocs = [_]FakeEntry{ .{ .name = "plain.txt" }, .{ .name = "a b.txt" } };
+const fakeFolders = [_]FakeFolder{
+    .{ .path = ".", .entries = &fakeTop },
+    .{ .path = "src\\", .entries = &fakeSrc },
+    .{ .path = "src/", .entries = &fakeSrc },
+    .{ .path = ".\\src\\", .entries = &fakeSrc },
+    .{ .path = "My Documents\\", .entries = &fakeDocs },
+    .{ .path = "empty\\", .entries = &.{} },
+};
+
+var fakeListings: usize = 0; // how often the stand-in was asked for a folder
+
+fn fakeListFolder(dir: []const u8, out: *List(Entry)) bool {
+    fakeListings += 1;
+    for (fakeFolders) |f| {
+        if (!std.mem.eql(u8, f.path, dir)) continue;
+        for (f.entries) |e| out.append(.{ .name = a.dupe(u8, e.name) catch unreachable, .isDir = e.isDir });
+        return true;
+    }
+    return false;
+}
+
+fn fakeAbbrNames() []const []const u8 {
+    return &.{ "GS", "gco", "gs", "ls" };
+}
+
+fn fakePathNames() []const []const u8 {
+    return &.{ "code", "echo", "explorer", "git", "gs", "gsutil", "node", "notepad", "where" };
+}
+
+fn fakeEnvNames(alloc: std.mem.Allocator) []const []const u8 {
+    _ = alloc;
+    return &.{ "windir", "PATH", "USERPROFILE", "TEMP", "PATHEXT" };
+}
+
+var fakeDir: []const u8 = "C:\\work";
+
+fn fakeCurrentDir(alloc: std.mem.Allocator) []const u8 {
+    _ = alloc;
+    return fakeDir;
+}
+
+const fakeSys = Sys{
+    .builtinNames = builtins.builtinNames,
+    .abbrNames = fakeAbbrNames,
+    .pathNames = fakePathNames,
+    .envNames = fakeEnvNames,
+    .listFolder = fakeListFolder,
+    .currentDir = fakeCurrentDir,
+};
+
+// What Tab offers for `line` on the stand-in machine, quoted as replxx gets
+// it, and how many characters before the cursor it replaces.
+fn expectTab(line: []const u8, contextLen: usize, want: []const []const u8) !void {
+    const w = tabCandidates(&fakeSys, line);
+    defer found.len = 0;
+    try testing.expectEqual(contextLen, w.contextLen);
+    const q = setQuote(found.slice(), w.openQuote);
+    var got = List([]const u8){};
+    for (found.slice()) |c| got.append(quotedText(c, q));
+    try testing.expectEqual(want.len, got.len);
+    for (want, got.slice()) |x, y| try testing.expectEqualStrings(x, y);
+}
+
+fn expectFirst(line: []const u8, want: ?[]const u8) !void {
+    newPrompt();
+    const got = firstCandidateWith(&fakeSys, line);
+    if (want) |text| {
+        try testing.expect(got != null);
+        try testing.expectEqualStrings(text, got.?);
+    } else try testing.expect(got == null);
+}
+
+// --- matchTier
+
+test "matchTier: starts with it, starts with it in another case, contains it" {
+    try testing.expectEqual(@as(?u8, 0), matchTier("Doc", "Documents"));
+    try testing.expectEqual(@as(?u8, 0), matchTier("Documents", "Documents"));
+    try testing.expectEqual(@as(?u8, 0), matchTier("", "Documents"));
+    try testing.expectEqual(@as(?u8, 0), matchTier("", ""));
+    try testing.expectEqual(@as(?u8, 1), matchTier("doc", "Documents"));
+    try testing.expectEqual(@as(?u8, 1), matchTier("DOCUMENTS", "Documents"));
+    try testing.expectEqual(@as(?u8, 2), matchTier("doc", "My Documents"));
+    try testing.expectEqual(@as(?u8, 2), matchTier("Doc", "My Documents"));
+    try testing.expectEqual(@as(?u8, 2), matchTier("ENTS", "Documents"));
+    try testing.expectEqual(@as(?u8, null), matchTier("dcm", "Documents"));
+    try testing.expectEqual(@as(?u8, null), matchTier("Documentss", "Documents"));
+    try testing.expectEqual(@as(?u8, null), matchTier("x", ""));
+}
+
+// --- commands
+
+test "command: builtins, abbreviations and PATH programs that start with the word, sorted" {
+    try expectTab("e", 1, &.{ "echo", "exit", "explorer" });
+    try expectTab("ec", 2, &.{"echo"});
+    try expectTab("c", 1, &.{ "cd", "clear", "code" });
+    try expectTab("  no", 2, &.{ "node", "notepad" });
+    try expectTab("wh", 2, &.{"where"});
+    try expectTab("gc", 2, &.{"gco"});
+    try expectTab("qq", 2, &.{});
+}
+
+test "command: each name is offered once" {
+    // echo is a builtin and a program, ls a builtin and an abbreviation, gs
+    // an abbreviation and a program
+    try expectTab("ec", 2, &.{"echo"});
+    try expectTab("l", 1, &.{"ls"});
+    try expectTab("g", 1, &.{ "gco", "git", "gs", "gsutil" });
+    // abbreviations that differ in case are two; the program is either
+    try expectTab("gS", 2, &.{ "GS", "gs", "gsutil" });
+}
+
+test "command: the same word in another case is the second choice" {
+    try expectTab("EX", 2, &.{ "exit", "explorer" });
+    try expectTab("Ec", 2, &.{"echo"});
+    // an exact start wins: the abbreviation GS, not gs, gsutil or git
+    try expectTab("G", 1, &.{"GS"});
+    try expectTab("GS", 2, &.{"GS"});
+}
+
+test "command: a name that only contains the word is the last choice" {
+    try expectTab("ote", 3, &.{"notepad"});
+    try expectTab("OD", 2, &.{ "code", "node" });
+    try expectTab("it", 2, &.{ "exit", "git" });
+    // not when anything starts with it
+    try expectTab("cl", 2, &.{"clear"});
+}
+
+test "command: the word after a pipe is a command again" {
+    try expectTab("dir | wh", 2, &.{"where"});
+    try expectTab("dir|ec", 2, &.{"echo"});
+    try expectTab("a b | c d | pw", 2, &.{"pwd"});
+}
+
+test "command: an opening quote is kept" {
+    try expectTab("\"ec", 3, &.{"\"echo\""});
+    try expectTab("'ex", 3, &.{ "'exit'", "'explorer'" });
+}
+
+test "command: an empty word offers nothing" {
+    try expectTab("", 0, &.{});
+    try expectTab("   ", 0, &.{});
+    try expectTab("dir | ", 0, &.{});
+    try expectTab("\"", 1, &.{});
+    try expectTab("dir | ''", 2, &.{});
+}
+
+test "command: with a folder in it, it is completed as a path" {
+    try expectTab("src\\m", 5, &.{"src\\main.zig"});
+    try expectTab("dir | src/w", 5, &.{"src/win.zig"});
+    try expectTab(".\\src\\te", 8, &.{".\\src\\testing\\"});
+    try expectTab("missing\\ec", 10, &.{});
+}
+
+// --- paths
+
+test "path: an argument is a file or folder, never a command" {
+    try expectTab("echo bu", 2, &.{"build.zig"});
+    try expectTab("echo no", 2, &.{"notes.txt"});
+    try expectTab("echo ech", 3, &.{});
+    try expectTab("dir | findstr ex", 2, &.{});
+    try expectTab("ls src\\", 4, &.{ "src\\main.zig", "src\\testing\\", "src\\win.zig" });
+    try expectTab("ls src\\w", 5, &.{"src\\win.zig"});
+    // the folder part stays as typed
+    try expectTab("ls src/te", 6, &.{"src/testing\\"});
+    try expectTab("ls missing\\", 8, &.{});
+    try expectTab("ls empty\\", 6, &.{});
+}
+
+test "path: an empty argument lists the folder, sorted without regard to case" {
+    const all = [_][]const u8{ "\"build.zig\"", "\"My Documents\\", "\"notes.txt\"", "\"old-docs.txt\"", "\"README.md\"", "\"readme.txt\"", "\"Scripts\\", "\"src\\" };
+    try expectTab("ls ", 0, &all);
+    try expectTab("ls src ", 0, &all);
+    try expectTab("ls \"", 1, &all);
+    try expectTab("ls \"\"", 2, &all);
+    try expectTab("a | b ", 0, &all);
+}
+
+test "path: names that start with the word exactly are the first choice" {
+    try expectTab("ls s", 1, &.{"src\\"});
+    try expectTab("ls S", 1, &.{"Scripts\\"});
+    try expectTab("ls READ", 4, &.{"README.md"});
+    try expectTab("ls r", 1, &.{"readme.txt"});
+}
+
+test "path: then names that start with it in another case" {
+    try expectTab("ls Read", 4, &.{ "README.md", "readme.txt" });
+    try expectTab("ls SRC", 3, &.{"src\\"});
+    try expectTab("ls MY", 2, &.{"\"My Documents\\"});
+    try expectTab("ls src\\MAIN", 8, &.{"src\\main.zig"});
+}
+
+test "path: then names that contain it" {
+    try expectTab("ls doc", 3, &.{ "\"My Documents\\", "\"old-docs.txt\"" });
+    try expectTab("ls ZIG", 3, &.{"build.zig"});
+    try expectTab("ls src\\in", 6, &.{ "src\\main.zig", "src\\testing\\", "src\\win.zig" });
+    // not when a name starts with it
+    try expectTab("ls o", 1, &.{"old-docs.txt"});
+    try expectTab("ls zzz", 3, &.{});
+}
+
+test "path: a name with a blank quotes the whole set, and a folder stays open" {
+    try expectTab("ls M", 1, &.{"\"My Documents\\"});
+    try expectTab("ls \"My Documents\\", 14, &.{ "\"My Documents\\a b.txt\"", "\"My Documents\\plain.txt\"" });
+    try expectTab("ls \"My Documents\"\\p", 16, &.{"\"My Documents\\plain.txt\""});
+    try expectTab("ls 'My Documents\\a", 15, &.{"'My Documents\\a b.txt'"});
+    try expectTab("ls \"sr", 3, &.{"\"src\\"});
+}
+
+test "path: names that start with a dot are offered only for a word that starts with one" {
+    try expectTab("ls .", 1, &.{ ".\\", ".git\\", ".gitignore" });
+    try expectTab("ls .g", 2, &.{ ".git\\", ".gitignore" });
+    try expectTab("ls .giti", 5, &.{".gitignore"});
+    try expectTab("ls .GIT", 4, &.{ ".git\\", ".gitignore" });
+    // not for a word they merely contain, and not in a listing
+    try expectTab("ls git", 3, &.{});
+    try expectTab("ls giti", 4, &.{});
+    try expectTab("cd ", 0, &.{ "\"My Documents\\", "\"Scripts\\", "\"src\\" });
+}
+
+test "path: %NAME% in the folder part is looked up, and kept as typed" {
+    try testing.expect(win.setEnv("ZAP_TEST_COMPLETER_DIR", "src", a));
+    defer _ = win.setEnv("ZAP_TEST_COMPLETER_DIR", null, a);
+    try expectTab("ls %ZAP_TEST_COMPLETER_DIR%\\m", 26, &.{"%ZAP_TEST_COMPLETER_DIR%\\main.zig"});
+    try expectTab("ls %ZAP_TEST_COMPLETER_NONE%\\m", 27, &.{});
+}
+
+test "expandVars: known names are replaced, anything else is text" {
+    try testing.expect(win.setEnv("ZAP_TEST_COMPLETER_X", "C:\\x y", a));
+    defer _ = win.setEnv("ZAP_TEST_COMPLETER_X", null, a);
+    try testing.expectEqualStrings("plain\\", expandVars("plain\\"));
+    try testing.expectEqualStrings("C:\\x y\\", expandVars("%ZAP_TEST_COMPLETER_X%\\"));
+    try testing.expectEqualStrings("a\\C:\\x y\\C:\\x y\\", expandVars("a\\%zap_test_completer_x%\\%ZAP_TEST_COMPLETER_X%\\"));
+    try testing.expectEqualStrings("%ZAP_TEST_COMPLETER_NONE%\\", expandVars("%ZAP_TEST_COMPLETER_NONE%\\"));
+    try testing.expectEqualStrings("50% of C:\\x y\\", expandVars("50% of %ZAP_TEST_COMPLETER_X%\\"));
+    try testing.expectEqualStrings("%%\\100%\\", expandVars("%%\\100%\\"));
+}
+
+test "path: . and .. are offered for exactly that, in a folder that exists" {
+    try expectTab("cd ..", 2, &.{"..\\"});
+    try expectTab("ls src\\..", 6, &.{"src\\..\\"});
+    try expectTab("ls src/.", 5, &.{"src/.\\"});
+    try expectTab("ls \"My Documents\\..", 16, &.{"\"My Documents\\..\\"});
+    try expectTab("> ..", 2, &.{"..\\"});
+    try expectFirst("cd ..", "cd ..\\");
+    try expectFirst("cd src\\..", "cd src\\..\\");
+    // an empty folder has them as well
+    try expectTab("cd empty\\..", 8, &.{"empty\\..\\"});
+    // no such folder, three dots, a name that goes on, a command
+    try expectTab("cd missing\\..", 10, &.{});
+    try expectTab("cd ...", 3, &.{});
+    try expectTab("cd ..g", 3, &.{});
+    try expectTab("cd missing\\.", 9, &.{});
+    try expectTab("..", 2, &.{});
+    try expectFirst("cd missing\\..", null);
+}
+
+test "path: typing never asks a server, Tab does" {
+    newPrompt();
+    fakeListings = 0;
+    try testing.expect(firstCandidateWith(&fakeSys, "ls \\\\server\\sh") == null);
+    try testing.expect(firstCandidateWith(&fakeSys, "ls //server/share/") == null);
+    try testing.expect(firstCandidateWith(&fakeSys, "\\\\server\\share\\to") == null);
+    try testing.expect(firstCandidateWith(&fakeSys, "cd \"\\\\server\\my share\\") == null);
+    try testing.expectEqual(@as(usize, 0), fakeListings);
+    // a single separator is this drive
+    try testing.expect(firstCandidateWith(&fakeSys, "ls \\sh") == null);
+    try testing.expectEqual(@as(usize, 1), fakeListings);
+    try expectTab("ls \\\\server\\sh", 11, &.{});
+    try testing.expectEqual(@as(usize, 2), fakeListings);
+    // and the next keystroke is not held back by what Tab was allowed
+    try testing.expectEqualStrings("ls build.zig", firstCandidateWith(&fakeSys, "ls bu").?);
+}
+
+test "path: a server named through a variable is not asked while typing either" {
+    try testing.expect(win.setEnv("ZAP_TEST_COMPLETER_SHARE", "\\\\server\\share", a));
+    defer _ = win.setEnv("ZAP_TEST_COMPLETER_SHARE", null, a);
+    newPrompt();
+    fakeListings = 0;
+    try testing.expect(firstCandidateWith(&fakeSys, "ls %ZAP_TEST_COMPLETER_SHARE%\\x") == null);
+    try testing.expectEqual(@as(usize, 0), fakeListings);
+}
+
+test "currentWord: its text outlives firstCandidate, and firstCandidate's result outlives it" {
+    // so that the word would be among the first things in the arena they
+    // once shared, where the next call writes
+    _ = firstCandidateWith(&fakeSys, "qq");
+    const w = currentWord("cd sr").?;
+    const first = firstCandidateWith(&fakeSys, "ls bu").?;
+    try testing.expectEqualStrings("sr", w.text);
+    const w2 = currentWord("echo other").?;
+    try testing.expectEqualStrings("ls build.zig", first);
+    try testing.expectEqualStrings("other", w2.text);
+}
+
+test "firstCandidate: its own result may be asked about" {
+    newPrompt();
+    const first = firstCandidateWith(&fakeSys, "ls sr").?;
+    try testing.expectEqualStrings("ls src\\", first);
+    // src holds main.zig, testing and win.zig: nothing in common
+    try testing.expect(firstCandidateWith(&fakeSys, first) == null);
+    const one = firstCandidateWith(&fakeSys, "ls src\\m").?;
+    try testing.expectEqualStrings("ls src\\main.zig", firstCandidateWith(&fakeSys, one).?);
+}
+
+// --- cd and z
+
+test "cd and z: only folders are offered" {
+    try expectTab("cd ", 0, &.{ "\"My Documents\\", "\"Scripts\\", "\"src\\" });
+    try expectTab("z ", 0, &.{ "\"My Documents\\", "\"Scripts\\", "\"src\\" });
+    try expectTab("cd s", 1, &.{"src\\"});
+    try expectTab("z S", 1, &.{"Scripts\\"});
+    try expectTab("CD sc", 2, &.{"Scripts\\"});
+    try expectTab("cd doc", 3, &.{"\"My Documents\\"});
+    try expectTab("cd src\\", 4, &.{"src\\testing\\"});
+    try expectTab("cd .", 1, &.{ ".\\", ".git\\" });
+    try expectTab("dir | cd s", 1, &.{"src\\"});
+    try expectTab("\"cd\" s", 1, &.{"src\\"});
+    // files are no match at all, in any tier
+    try expectTab("cd READ", 4, &.{});
+    try expectTab("cd bu", 2, &.{});
+    try expectTab("z src\\m", 5, &.{});
+}
+
+test "cd and z: other commands, and words that merely say cd, get files too" {
+    try expectTab("ls bu", 2, &.{"build.zig"});
+    try expectTab("echo cd bu", 2, &.{"build.zig"});
+    try expectTab("cdx bu", 2, &.{"build.zig"});
+    try expectTab("cd x | ls bu", 2, &.{"build.zig"});
+}
+
+// --- redirection
+
+test "redirection: the word after < or > is a file, whatever the command" {
+    try expectTab("sort < no", 2, &.{"notes.txt"});
+    try expectTab("sort <no", 2, &.{"notes.txt"});
+    try expectTab("echo hi > bu", 2, &.{"build.zig"});
+    try expectTab("echo hi >> src\\m", 5, &.{"src\\main.zig"});
+    try expectTab("cd > no", 2, &.{"notes.txt"});
+    try expectTab("cd src > bu", 2, &.{"build.zig"});
+    // but cd's own argument after it is a folder again
+    try expectTab("cd > out.txt s", 1, &.{"src\\"});
+    // an empty one lists the folder
+    try expectTab("sort < src\\", 4, &.{ "src\\main.zig", "src\\testing\\", "src\\win.zig" });
+    try expectTab("echo hi > ", 0, &.{ "\"build.zig\"", "\"My Documents\\", "\"notes.txt\"", "\"old-docs.txt\"", "\"README.md\"", "\"readme.txt\"", "\"Scripts\\", "\"src\\" });
+}
+
+test "redirection: a target in front does not use up the command position" {
+    // "ec" would find nothing as a file
+    try expectTab("> out.txt ec", 2, &.{"echo"});
+    try expectTab("< in.txt wh", 2, &.{"where"});
+    try expectTab("a | > out.txt pw", 2, &.{"pwd"});
+    // and the target itself is a file: "ec" as a command would offer echo
+    try expectTab("> bu", 2, &.{"build.zig"});
+    try expectTab("> ec", 2, &.{});
+    try expectTab("a | > no", 2, &.{"notes.txt"});
+    // after the command, arguments as usual
+    try expectTab("> out.txt cd s", 1, &.{"src\\"});
+    try expectTab("> out.txt echo bu", 2, &.{"build.zig"});
+}
+
+// --- %VARIABLES%
+
+test "variables: a word that starts with % offers names as %NAME%" {
+    try expectTab("echo %PA", 3, &.{ "%PATH%", "%PATHEXT%" });
+    try expectTab("echo %TE", 3, &.{"%TEMP%"});
+    try expectTab("echo %", 1, &.{ "%PATH%", "%PATHEXT%", "%TEMP%", "%USERPROFILE%", "%windir%" });
+    try expectTab("echo %zz", 3, &.{});
+    // in any position
+    try expectTab("%win", 4, &.{"%windir%"});
+    try expectTab("cd %US", 3, &.{"%USERPROFILE%"});
+    try expectTab("echo hi > %TE", 3, &.{"%TEMP%"});
+    try expectTab("echo \"%TE", 4, &.{"\"%TEMP%\""});
+}
+
+test "variables: the three tiers apply to the name" {
+    try expectTab("echo %pa", 3, &.{ "%PATH%", "%PATHEXT%" });
+    try expectTab("echo %WIN", 4, &.{"%windir%"});
+    try expectTab("echo %ROF", 4, &.{"%USERPROFILE%"});
+    try expectTab("echo %ext", 4, &.{"%PATHEXT%"});
+    // "T" starts TEMP, so the names that contain a t are not offered
+    try expectTab("echo %T", 2, &.{"%TEMP%"});
+}
+
+test "variables: once the name is closed, or a folder follows, the word is a path" {
+    try expectTab("echo %PATH%", 6, &.{});
+    try expectTab("echo %PA\\", 4, &.{});
+    try expectTab("echo 50%", 3, &.{});
+}
+
+test "variables: the real names come from the environment" {
+    try testing.expect(win.setEnv("ZAP_TEST_COMPLETER_ONE", "1", a));
+    try testing.expect(win.setEnv("ZAP_TEST_COMPLETER_TWO", "2", a));
+    defer _ = win.setEnv("ZAP_TEST_COMPLETER_ONE", null, a);
+    defer _ = win.setEnv("ZAP_TEST_COMPLETER_TWO", null, a);
+    _ = collect(&realSys, "echo %ZAP_TEST_COMPLETER_");
+    try expectFound(&.{ file("%ZAP_TEST_COMPLETER_ONE%"), file("%ZAP_TEST_COMPLETER_TWO%") });
+    _ = collect(&realSys, "echo %zap_test_completer_t");
+    try expectFound(&.{file("%ZAP_TEST_COMPLETER_TWO%")});
+    try testing.expectEqualStrings("echo %ZAP_TEST_COMPLETER_ONE%", firstCandidate("echo %ZAP_TEST_COMPLETER_O").?);
+}
+
+// --- sortAndDedupe
+
+test "sortAndDedupe: without regard to case, equal names once" {
     found.len = 0;
-    addMatches("e", builtins.builtinNames());
-    try expectFound(&.{ file("echo"), file("exit") });
-    addMatches("C", builtins.builtinNames());
-    try expectFound(&.{ file("cd"), file("clear") });
-    addMatches("EXIT", builtins.builtinNames());
-    try expectFound(&.{file("exit")});
-    addMatches("q", builtins.builtinNames());
+    for ([_][]const u8{ "b", "A", "c", "B", "a", "b", "A" }) |name| found.append(file(name));
+    sortAndDedupe();
+    try expectFound(&.{ file("A"), file("a"), file("B"), file("b"), file("c") });
+}
+
+test "sortAndDedupe: a PATH program gives way to the same name in any case" {
+    found.len = 0;
+    found.append(.{ .text = "Echo", .isDir = false, .pathCmd = true });
+    found.append(file("echo"));
+    found.append(.{ .text = "git", .isDir = false, .pathCmd = true });
+    found.append(.{ .text = "ECHO", .isDir = false, .pathCmd = true });
+    sortAndDedupe();
+    try expectFound(&.{ file("echo"), file("git") });
+}
+
+// --- firstCandidate
+
+test "firstCandidate: the line with its only candidate" {
+    try expectFirst("ec", "echo");
+    try expectFirst("gi", "git");
+    try expectFirst("dir | wh", "dir | where");
+    try expectFirst("ls bu", "ls build.zig");
+    try expectFirst("ls src\\w", "ls src\\win.zig");
+    try expectFirst("cd s", "cd src\\");
+    try expectFirst("echo hi > no", "echo hi > notes.txt");
+    try expectFirst("> out.txt ec", "> out.txt echo");
+    try expectFirst("echo %TE", "echo %TEMP%");
+    // nothing left to add: the line itself
+    try expectFirst("echo", "echo");
+}
+
+test "firstCandidate: the word is replaced, so the line may not start as typed" {
+    try expectFirst("ls READ", "ls README.md");
+    try expectFirst("EXI", "exit");
+    try expectFirst("cd doc", "cd \"My Documents\\");
+    try expectFirst("ls M", "ls \"My Documents\\");
+    try expectFirst("ls \"My Documents\"\\p", "ls \"My Documents\\plain.txt\"");
+    try expectFirst("ote", "notepad");
+}
+
+test "firstCandidate: several candidates count when they all go on the same way" {
+    // %PATH% and %PATHEXT% share "%PATH"; .git\ and .gitignore share ".git"
+    try expectFirst("echo %PA", "echo %PATH%");
+    try expectFirst("ls .g", "ls .git\\");
+    // ".\\" is offered too, and shares no more than the dot
+    try expectFirst("ls .", null);
+    // nothing in common beyond what is typed
+    try expectFirst("gs", null); // gs and gsutil
+    try expectFirst("e", null);
+    try expectFirst("ex", null);
+    try expectFirst("g", null);
+    try expectFirst("ls src\\", null);
+    try expectFirst("ls Read", null);
+    try expectFirst("ls doc", null);
+    try expectFirst("cd ", null);
+    try expectFirst("echo %", null);
+}
+
+test "firstCandidate: nothing to offer" {
+    try expectFirst("", null);
+    try expectFirst("  ", null);
+    try expectFirst("qq", null);
+    try expectFirst("dir | ", null);
+    try expectFirst("ls zzz", null);
+    try expectFirst("cd bu", null);
+    try expectFirst("ls empty\\", null);
+}
+
+test "firstCandidate: an empty argument with one thing to offer" {
+    try expectFirst("cd src\\", "cd src\\testing\\");
+    try expectFirst("cd src\\ src\\", "cd src\\ src\\testing\\");
+}
+
+// --- the listed folder is remembered
+
+test "listing: a word typed further reads its folder once" {
+    newPrompt();
+    fakeListings = 0;
+    try testing.expectEqualStrings("ls build.zig", firstCandidateWith(&fakeSys, "ls b").?);
+    try testing.expectEqualStrings("ls build.zig", firstCandidateWith(&fakeSys, "ls bu").?);
+    try testing.expectEqualStrings("ls build.zig", firstCandidateWith(&fakeSys, "ls bui").?);
+    try testing.expectEqual(@as(usize, 1), fakeListings);
+    // another folder is read, and replaces the one remembered
+    try testing.expectEqualStrings("ls build.zig src\\main.zig", firstCandidateWith(&fakeSys, "ls build.zig src\\m").?);
+    try testing.expectEqual(@as(usize, 2), fakeListings);
+    try testing.expectEqualStrings("ls build.zig src\\main.zig", firstCandidateWith(&fakeSys, "ls build.zig src\\ma").?);
+    try testing.expectEqual(@as(usize, 2), fakeListings);
+    // commands and variables read no folder at all
+    try testing.expectEqualStrings("echo", firstCandidateWith(&fakeSys, "ec").?);
+    try testing.expectEqualStrings("echo %TEMP%", firstCandidateWith(&fakeSys, "echo %TE").?);
+    try testing.expectEqual(@as(usize, 2), fakeListings);
+}
+
+test "listing: a line that does not continue the last one, or a new prompt, reads again" {
+    newPrompt();
+    fakeListings = 0;
+    _ = firstCandidateWith(&fakeSys, "ls bu");
+    try testing.expectEqual(@as(usize, 1), fakeListings);
+    // a character deleted
+    _ = firstCandidateWith(&fakeSys, "ls b");
+    try testing.expectEqual(@as(usize, 2), fakeListings);
+    // another line
+    _ = firstCandidateWith(&fakeSys, "cd s");
+    try testing.expectEqual(@as(usize, 3), fakeListings);
+    _ = firstCandidateWith(&fakeSys, "cd sr");
+    try testing.expectEqual(@as(usize, 3), fakeListings);
+    newPrompt();
+    _ = firstCandidateWith(&fakeSys, "cd src");
+    try testing.expectEqual(@as(usize, 4), fakeListings);
+    // the same line after the current folder changed
+    fakeDir = "C:\\work\\src";
+    defer fakeDir = "C:\\work";
+    _ = firstCandidateWith(&fakeSys, "cd src");
+    try testing.expectEqual(@as(usize, 5), fakeListings);
+    _ = firstCandidateWith(&fakeSys, "cd src");
+    try testing.expectEqual(@as(usize, 5), fakeListings);
+    // a folder that does not exist is remembered as empty, not asked for again
+    _ = firstCandidateWith(&fakeSys, "cd src missing\\");
+    _ = firstCandidateWith(&fakeSys, "cd src missing\\x");
+    try testing.expectEqual(@as(usize, 6), fakeListings);
+}
+
+test "listing: Tab always reads the folder, and leaves it for the typing that follows" {
+    newPrompt();
+    fakeListings = 0;
+    _ = firstCandidateWith(&fakeSys, "ls b");
+    try testing.expectEqual(@as(usize, 1), fakeListings);
+    _ = tabCandidates(&fakeSys, "ls b");
+    try expectFound(&.{file("build.zig")});
+    try testing.expectEqual(@as(usize, 2), fakeListings);
+    _ = tabCandidates(&fakeSys, "ls b");
+    found.len = 0;
+    try testing.expectEqual(@as(usize, 3), fakeListings);
+    _ = firstCandidateWith(&fakeSys, "ls build.zig");
+    try testing.expectEqual(@as(usize, 3), fakeListings);
+}
+
+// --- the real system
+//
+// Off Windows no file exists and PATH is empty, so only builtins (and
+// whatever abbreviations there are) can be commands; the lines below are
+// chosen so that the same holds on a real machine.
+
+test "real: builtins are commands, and an argument finds no file of that name" {
+    newPrompt();
+    var w = collect(&realSys, "pw");
+    try testing.expectEqual(@as(usize, 2), w.contextLen);
+    // a real PATH may hold other programs that start with "pw"
+    var pwds: usize = 0;
+    for (found.slice()) |c| {
+        try testing.expect(std.mem.startsWith(u8, c.text, "pw") and !c.isDir);
+        if (std.mem.eql(u8, c.text, "pwd")) pwds += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), pwds);
+    w = collect(&realSys, "echo zap-test-missing\\ec");
+    try testing.expectEqual(@as(usize, 19), w.contextLen);
     try expectFound(&.{});
-    addMatches("ab", &.{ "abc", "xab", "AB", "a", "abd" });
-    try expectFound(&.{ file("abc"), file("AB"), file("abd") });
+    try testing.expect(firstCandidate("echo zap-test-missing\\ec") == null);
 }
-
-test "addMatches: two calls collect into one set" {
-    found.len = 0;
-    addMatches("e", builtins.builtinNames());
-    addMatches("e", &.{ "edit.exe", "find.exe" });
-    try expectFound(&.{ file("echo"), file("exit"), file("edit.exe") });
-}
-
-// --- Windows only: addPathMatches against a temp folder
 
 fn makeTree() []u8 {
     const dir = testing_helpers.tempDir("completer");
@@ -427,18 +1265,23 @@ fn makeTree() []u8 {
     return dir;
 }
 
-test "addPathMatches: everything in a folder, sorted without regard to case, folders with a backslash" {
+// one folder of the real disk, as collect leaves it
+fn realPaths(dirPart: []const u8, typed: []const u8, foldersOnly: bool) void {
+    newPrompt();
+    found.len = 0;
+    bestTier = worstTier;
+    addPaths(&realSys, dirPart, typed, foldersOnly);
+    sortAndDedupe();
+}
+
+test "real: a folder's contents, sorted, folders with a backslash, no dot names" {
     if (!testing_helpers.onWindows) return error.SkipZigTest;
     const dir = makeTree();
     defer testing_helpers.removeTree(dir);
     const d = common.concat(&.{ dir, "\\" });
-    found.len = 0;
 
-    // an empty prefix lists dot files too; "." and ".." are never offered
-    addPathMatches(d, "");
+    realPaths(d, "", false);
     try expectFound(&.{
-        folder(common.concat(&.{ d, ".config\\" })),
-        file(common.concat(&.{ d, ".hidden" })),
         folder(common.concat(&.{ d, "a-dir\\" })),
         file(common.concat(&.{ d, "A.txt" })),
         file(common.concat(&.{ d, "b.txt" })),
@@ -447,52 +1290,62 @@ test "addPathMatches: everything in a folder, sorted without regard to case, fol
         file(common.concat(&.{ d, "My file.txt" })),
         file(common.concat(&.{ d, "Zed" })),
     });
+    realPaths(d, "", true);
+    try expectFound(&.{ folder(common.concat(&.{ d, "a-dir\\" })), folder(common.concat(&.{ d, "My Docs\\" })) });
+    // "." and ".." are never offered
+    realPaths(d, ".", false);
+    try expectFound(&.{ folder(common.concat(&.{ d, ".\\" })), folder(common.concat(&.{ d, ".config\\" })), file(common.concat(&.{ d, ".hidden" })) });
+    realPaths(d, "..", false);
+    try expectFound(&.{folder(common.concat(&.{ d, "..\\" }))});
+    realPaths(common.concat(&.{ d, "zap-test-missing\\" }), "..", false);
+    try expectFound(&.{});
+    realPaths(d, ".c", true);
+    try expectFound(&.{folder(common.concat(&.{ d, ".config\\" }))});
+    realPaths(d, ".h", false);
+    try expectFound(&.{file(common.concat(&.{ d, ".hidden" }))});
+    realPaths(d, "h", false);
+    try expectFound(&.{});
 }
 
-test "addPathMatches: the prefix is matched in any case and the folder part is kept as typed" {
+test "real: the three tiers, and the folder part kept as typed" {
     if (!testing_helpers.onWindows) return error.SkipZigTest;
     const dir = makeTree();
     defer testing_helpers.removeTree(dir);
     const d = common.concat(&.{ dir, "\\" });
-    found.len = 0;
 
-    addPathMatches(d, "a");
-    try expectFound(&.{ folder(common.concat(&.{ d, "a-dir\\" })), file(common.concat(&.{ d, "A.txt" })) });
-    addPathMatches(d, "MY");
+    realPaths(d, "a", false);
+    try expectFound(&.{folder(common.concat(&.{ d, "a-dir\\" }))});
+    realPaths(d, "A", false);
+    try expectFound(&.{file(common.concat(&.{ d, "A.txt" }))});
+    realPaths(d, "MY", false);
     try expectFound(&.{ folder(common.concat(&.{ d, "My Docs\\" })), file(common.concat(&.{ d, "My file.txt" })) });
-    addPathMatches(d, "my f");
+    realPaths(d, "my f", false);
     try expectFound(&.{file(common.concat(&.{ d, "My file.txt" }))});
-    addPathMatches(d, "zed");
+    realPaths(d, "zed", false);
     try expectFound(&.{file(common.concat(&.{ d, "Zed" }))});
-    addPathMatches(d, "nothing-like-this");
+    realPaths(d, "docs", false);
+    try expectFound(&.{folder(common.concat(&.{ d, "My Docs\\" }))});
+    realPaths(d, "TXT", false);
+    try expectFound(&.{
+        file(common.concat(&.{ d, "A.txt" })),
+        file(common.concat(&.{ d, "b.txt" })),
+        file(common.concat(&.{ d, "it's.txt" })),
+        file(common.concat(&.{ d, "My file.txt" })),
+    });
+    realPaths(d, "nothing-like-this", false);
     try expectFound(&.{});
 
     // a forward slash typed by the user stays in the result
     const fwd = common.concat(&.{ dir, "/" });
-    addPathMatches(fwd, "b");
+    realPaths(fwd, "b", false);
     try expectFound(&.{file(common.concat(&.{ fwd, "b.txt" }))});
     // one level down
     const inner = common.concat(&.{ d, "a-dir\\" });
-    addPathMatches(inner, "");
+    realPaths(inner, "", false);
     try expectFound(&.{file(common.concat(&.{ inner, "inner.txt" }))});
 }
 
-test "addPathMatches: dot files match a prefix that starts with a dot" {
-    if (!testing_helpers.onWindows) return error.SkipZigTest;
-    const dir = makeTree();
-    defer testing_helpers.removeTree(dir);
-    const d = common.concat(&.{ dir, "\\" });
-    found.len = 0;
-
-    addPathMatches(d, ".");
-    try expectFound(&.{ folder(common.concat(&.{ d, ".config\\" })), file(common.concat(&.{ d, ".hidden" })) });
-    addPathMatches(d, ".h");
-    try expectFound(&.{file(common.concat(&.{ d, ".hidden" }))});
-    addPathMatches(d, "h");
-    try expectFound(&.{});
-}
-
-test "addPathMatches: without a folder part the current folder is listed, and nothing is put in front" {
+test "real: without a folder part the current folder is listed, and nothing is put in front" {
     if (!testing_helpers.onWindows) return error.SkipZigTest;
     const dir = makeTree();
     defer testing_helpers.removeTree(dir);
@@ -501,39 +1354,91 @@ test "addPathMatches: without a folder part the current folder is listed, and no
     const old = win.currentDir(a);
     defer _ = win.setCurrentDir(old, a);
     try testing.expect(win.setCurrentDir(dir, a));
-    found.len = 0;
 
-    addPathMatches("", "a");
-    try expectFound(&.{ folder("a-dir\\"), file("A.txt") });
-    addPathMatches("a-dir\\", "in");
+    realPaths("", "a", false);
+    try expectFound(&.{folder("a-dir\\")});
+    realPaths("a-dir\\", "in", false);
     try expectFound(&.{file("a-dir\\inner.txt")});
     // a forward slash typed by the user is kept here too
-    addPathMatches("a-dir/", "");
+    realPaths("a-dir/", "", false);
     try expectFound(&.{file("a-dir/inner.txt")});
+
+    newPrompt();
+    _ = collect(&realSys, "cd ");
+    try expectFound(&.{ folder("a-dir\\"), folder("My Docs\\") });
+    _ = collect(&realSys, "z my");
+    try expectFound(&.{folder("My Docs\\")});
+    _ = collect(&realSys, "ls > ze");
+    try expectFound(&.{file("Zed")});
+    try testing.expectEqualStrings("cd \"My Docs\\", firstCandidate("cd M").?);
+    try testing.expectEqualStrings("ls b.txt", firstCandidate("ls b").?);
 }
 
-test "addPathMatches: a folder that does not exist offers nothing" {
+test "real: a folder that does not exist offers nothing" {
     if (!testing_helpers.onWindows) return error.SkipZigTest;
     const dir = testing_helpers.tempDir("completer-missing");
     defer testing_helpers.removeTree(dir);
-    found.len = 0;
 
-    addPathMatches(common.concat(&.{ dir, "\\zap-test-missing\\" }), "");
+    realPaths(common.concat(&.{ dir, "\\zap-test-missing\\" }), "", false);
     try expectFound(&.{});
-    addPathMatches(common.concat(&.{ dir, "\\" }), ""); // empty folder
+    realPaths(common.concat(&.{ dir, "\\" }), "", false); // empty folder
     try expectFound(&.{});
 }
 
-test "addPathMatches: names found on disk are quoted as one set" {
+test "real: a folder named through a variable" {
+    if (!testing_helpers.onWindows) return error.SkipZigTest;
+    const dir = makeTree();
+    defer testing_helpers.removeTree(dir);
+    try testing.expect(win.setEnv("ZAP_TEST_COMPLETER_TREE", dir, a));
+    defer _ = win.setEnv("ZAP_TEST_COMPLETER_TREE", null, a);
+
+    newPrompt();
+    _ = collect(&realSys, "ls %ZAP_TEST_COMPLETER_TREE%\\a-dir\\in");
+    try expectFound(&.{file("%ZAP_TEST_COMPLETER_TREE%\\a-dir\\inner.txt")});
+}
+
+test "real: a path is split at its last separator, quotes removed" {
+    if (!testing_helpers.onWindows) return error.SkipZigTest;
+    const dir = makeTree();
+    defer testing_helpers.removeTree(dir);
+    const d = common.concat(&.{ dir, "\\" });
+    // the lines below name the folder without quotes
+    if (std.mem.indexOfAny(u8, dir, " \t'") != null) return error.SkipZigTest;
+    newPrompt();
+
+    var w = collect(&realSys, common.concat(&.{ "ls ", d, "a-dir\\in" }));
+    try testing.expectEqual(@as(u8, 0), w.openQuote);
+    try testing.expectEqual(win.codePoints(d) + "a-dir\\in".len, w.contextLen);
+    try expectFound(&.{file(common.concat(&.{ d, "a-dir\\inner.txt" }))});
+
+    // an open quote, with a blank in the name
+    w = collect(&realSys, common.concat(&.{ "ls \"", d, "My Do" }));
+    try testing.expectEqual(@as(u8, '"'), w.openQuote);
+    try testing.expectEqual(1 + win.codePoints(d) + "My Do".len, w.contextLen);
+    try expectFound(&.{folder(common.concat(&.{ d, "My Docs\\" }))});
+
+    // a quote closed before the last part: what was typed inside it is kept
+    _ = collect(&realSys, common.concat(&.{ "ls \"", d, "My Docs\"\\" }));
+    try expectFound(&.{});
+    _ = collect(&realSys, common.concat(&.{ "ls \"", d, "a-dir\"\\i" }));
+    try expectFound(&.{file(common.concat(&.{ d, "a-dir\\inner.txt" }))});
+
+    // as a command, because of the folder in it
+    _ = collect(&realSys, common.concat(&.{ d, "ze" }));
+    try expectFound(&.{file(common.concat(&.{ d, "Zed" }))});
+    _ = collect(&realSys, common.concat(&.{ "dir | ", d, "b" }));
+    try expectFound(&.{file(common.concat(&.{ d, "b.txt" }))});
+}
+
+test "real: names found on disk are quoted as one set" {
     if (!testing_helpers.onWindows) return error.SkipZigTest;
     const dir = testing_helpers.tempDir("completer-quote");
     defer testing_helpers.removeTree(dir);
     testing_helpers.writeFile(testing_helpers.join(dir, "notes.txt"), "");
     win.makeDir(testing_helpers.join(dir, "no space"), a);
     const d = common.concat(&.{ dir, "\\" });
-    found.len = 0;
 
-    addPathMatches(d, "no");
+    realPaths(d, "no", false);
     const q = setQuote(found.slice(), 0);
     try testing.expectEqual(@as(u8, '"'), q);
     try testing.expectEqual(@as(usize, 2), found.len);
@@ -542,125 +1447,14 @@ test "addPathMatches: names found on disk are quoted as one set" {
     found.len = 0;
 }
 
-// --- collect: which kind of completion a line gets
-//
-// These run everywhere. Off Windows no file exists and PATH is empty, so path
-// completion finds nothing and only builtins are offered as commands; the
-// lines below are chosen so that the same holds on a real machine.
-
-// `found` starts with exactly these builtins, in this order; anything after
-// them is a PATH command with the same prefix
-fn expectCommands(prefix: []const u8, builtinsWanted: []const []const u8) !void {
-    defer found.len = 0;
-    try testing.expect(found.len >= builtinsWanted.len);
-    for (builtinsWanted, found.slice()[0..builtinsWanted.len]) |want, got| {
-        try testing.expectEqualStrings(want, got.text);
-    }
-    for (found.slice()[builtinsWanted.len..]) |got| {
-        try testing.expect(ciPrefix(prefix, got.text));
-    }
-    for (found.slice()) |got| try testing.expect(!got.isDir);
-}
-
-test "collect: the first word of a line is completed as a command" {
-    var w = collect("ec") orelse return error.TestExpectedAWord;
-    try testing.expectEqual(@as(usize, 2), w.contextLen);
-    try testing.expectEqual(@as(u8, 0), w.openQuote);
-    try expectCommands("ec", &.{"echo"});
-    w = collect("  EX") orelse return error.TestExpectedAWord;
-    try testing.expectEqual(@as(usize, 2), w.contextLen);
-    try expectCommands("EX", &.{"exit"});
-    // an opening quote is reported, so that the set is quoted with it
-    w = collect("\"ec") orelse return error.TestExpectedAWord;
-    try testing.expectEqual(@as(usize, 3), w.contextLen);
-    try testing.expectEqual(@as(u8, '"'), w.openQuote);
-    try expectCommands("ec", &.{"echo"});
-}
-
-test "collect: the word after a pipe is completed as a command" {
-    _ = collect("dir | ec") orelse return error.TestExpectedAWord;
-    try expectCommands("ec", &.{"echo"});
-    _ = collect("a b|c") orelse return error.TestExpectedAWord;
-    try expectCommands("c", &.{ "cd", "clear" });
-}
-
-test "collect: an argument is completed as a path, never as a command" {
-    // no file in the current folder starts like this, so nothing is offered:
-    // a builtin of that name is not a candidate
-    const w = collect("echo ech") orelse return error.TestExpectedAWord;
-    try testing.expectEqual(@as(usize, 3), w.contextLen);
-    try expectFound(&.{});
-    _ = collect("echo hi > ech") orelse return error.TestExpectedAWord;
-    try expectFound(&.{});
-    _ = collect("dir | findstr ech") orelse return error.TestExpectedAWord;
-    try expectFound(&.{});
-}
-
-test "collect: a command name with a folder in it is completed as a path" {
-    _ = collect("zap-test-missing\\ec") orelse return error.TestExpectedAWord;
-    try expectFound(&.{});
-    _ = collect("zap-test-missing/ec") orelse return error.TestExpectedAWord;
-    try expectFound(&.{});
-}
-
-test "collect: an empty word offers nothing, but is still replaced" {
-    // a lone quote as the command: not every builtin
-    var w = collect("\"") orelse return error.TestExpectedAWord;
-    try testing.expectEqual(@as(usize, 1), w.contextLen);
-    try testing.expectEqual(@as(u8, '"'), w.openQuote);
-    try expectFound(&.{});
-    w = collect("dir | ''") orelse return error.TestExpectedAWord;
-    try testing.expectEqual(@as(usize, 2), w.contextLen);
-    try expectFound(&.{});
-}
-
-test "collect: outside a word there is nothing to complete, and old candidates are dropped" {
-    _ = collect("ec") orelse return error.TestExpectedAWord;
-    try testing.expect(found.len != 0);
-    try testing.expect(collect("echo ") == null);
-    try testing.expectEqual(@as(usize, 0), found.len);
-    try testing.expect(collect("") == null);
-    try testing.expect(collect("echo hi |") == null);
-}
-
-test "collect: a path is split at its last separator, quotes removed" {
+test "real: PATH programs are offered without their extension, once" {
     if (!testing_helpers.onWindows) return error.SkipZigTest;
-    const dir = makeTree();
-    defer testing_helpers.removeTree(dir);
-    const d = common.concat(&.{ dir, "\\" });
-
-    var w = collect(common.concat(&.{ "ls ", d, "a-dir\\in" })) orelse return error.TestExpectedAWord;
-    try testing.expectEqual(@as(u8, 0), w.openQuote);
-    try testing.expectEqual(win.codePoints(d) + "a-dir\\in".len, w.contextLen);
-    try expectFound(&.{file(common.concat(&.{ d, "a-dir\\inner.txt" }))});
-
-    // an open quote, with a blank in the name
-    w = collect(common.concat(&.{ "ls \"", d, "My Do" })) orelse return error.TestExpectedAWord;
-    try testing.expectEqual(@as(u8, '"'), w.openQuote);
-    try testing.expectEqual(1 + win.codePoints(d) + "My Do".len, w.contextLen);
-    try expectFound(&.{folder(common.concat(&.{ d, "My Docs\\" }))});
-
-    // a quote closed before the last part: what was typed inside it is kept
-    _ = collect(common.concat(&.{ "ls \"", d, "My Docs\"\\" })) orelse return error.TestExpectedAWord;
-    try expectFound(&.{});
-    _ = collect(common.concat(&.{ "ls \"", d, "a-dir\"\\i" })) orelse return error.TestExpectedAWord;
-    try expectFound(&.{file(common.concat(&.{ d, "a-dir\\inner.txt" }))});
-
-    // as a command, because of the folder in it
-    _ = collect(common.concat(&.{ d, "ze" })) orelse return error.TestExpectedAWord;
-    try expectFound(&.{file(common.concat(&.{ d, "Zed" }))});
-    _ = collect(common.concat(&.{ "dir | ", d, "b" })) orelse return error.TestExpectedAWord;
-    try expectFound(&.{file(common.concat(&.{ d, "b.txt" }))});
-}
-
-test "collect: PATH commands follow the builtins, without their extension" {
-    if (!testing_helpers.onWindows) return error.SkipZigTest;
-    _ = collect("cmd") orelse return error.TestExpectedAWord;
-    var seen = false;
+    _ = collect(&realSys, "cmd");
+    var seen: usize = 0;
     for (found.slice()) |c| {
-        try testing.expect(ciPrefix("cmd", c.text));
-        if (std.ascii.eqlIgnoreCase(c.text, "cmd")) seen = true;
+        try testing.expect(std.mem.startsWith(u8, c.text, "cmd"));
+        if (std.mem.eql(u8, c.text, "cmd")) seen += 1;
     }
     found.len = 0;
-    try testing.expect(seen);
+    try testing.expectEqual(@as(usize, 1), seen);
 }

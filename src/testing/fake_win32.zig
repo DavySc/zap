@@ -91,3 +91,36 @@ export fn FindClose(h: ?*anyopaque) callconv(.c) i32 {
     _ = h;
     return 1;
 }
+
+// --- completer: the variables above as one block, "NAME=value\0...\0"
+
+var envBlock: []u16 = &.{};
+
+export fn GetEnvironmentStringsW() callconv(.c) ?[*]u16 {
+    var len: usize = 1;
+    for (vars) |slot| {
+        const v = slot orelse continue;
+        len += v.name.len + 1 + v.value.len + 1;
+    }
+    a.free(envBlock);
+    envBlock = a.alloc(u16, len) catch return null;
+    var i: usize = 0;
+    for (vars) |slot| {
+        const v = slot orelse continue;
+        @memcpy(envBlock[i .. i + v.name.len], v.name);
+        i += v.name.len;
+        envBlock[i] = '=';
+        @memcpy(envBlock[i + 1 .. i + 1 + v.value.len], v.value);
+        i += 1 + v.value.len;
+        envBlock[i] = 0;
+        i += 1;
+    }
+    envBlock[i] = 0;
+    return envBlock.ptr;
+}
+
+// the block is reused by the next call instead
+export fn FreeEnvironmentStringsW(block: [*]u16) callconv(.c) i32 {
+    _ = block;
+    return 1;
+}
