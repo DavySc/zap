@@ -348,6 +348,7 @@ pub fn main() void {
     {
         const t = h.typeAt(&z, &.{ "echo typed >> typed.txt", h.key.enter });
         s.truth("zap left when told to", !t.timedOut);
+        s.truth(h.fmt("zap exits with 0 (got {d}); screen: {s}", .{ t.code, t.screen }), t.code == 0);
         s.eq("typed.txt", "typed\n", h.readFile(h.fmt("{s}\\typed.txt", .{work})));
     }
 

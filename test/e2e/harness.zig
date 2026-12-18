@@ -322,6 +322,7 @@ const Drain = struct {
 pub const Typed = struct {
     screen: []u8, // everything drawn, escape sequences removed
     timedOut: bool,
+    code: u32,
 };
 
 // Type each piece at an interactive zap, with a pause after each so that it
@@ -353,6 +354,10 @@ pub fn typeAt(zap: *Zap, pieces: []const []const u8) Typed {
     _ = SetInformationJobObject(job, 9, &limits, @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
 
     var si = STARTUPINFOEXW{ .info = .{ .cb = @sizeOf(STARTUPINFOEXW) }, .attrs = list.ptr };
+    // Use "these" std handles, and give none: the child then takes its three
+    // from the pseudo-console. Without this it would be handed copies of our
+    // own redirected ones and never touch the terminal.
+    si.info.dwFlags = 0x100;
     var pi: PROCESS_INFORMATION = undefined;
     // 0x80000: the startup info carries an attribute list
     if (CreateProcessW(null, w(cmd.items).ptr, null, null, 0, CREATE_SUSPENDED | 0x80000, null, w(zap.cwd).ptr, &si.info, &pi) == 0) {
@@ -376,6 +381,8 @@ pub fn typeAt(zap: *Zap, pieces: []const []const u8) Typed {
     _ = WriteFile(inWrite, "exit\r", 5, &n, null);
 
     const timedOut = WaitForSingleObject(pi.hProcess, defaultTimeoutMs) == WAIT_TIMEOUT;
+    var code: DWORD = 0;
+    _ = GetExitCodeProcess(pi.hProcess, &code);
     _ = TerminateJobObject(job, 99);
     _ = WaitForSingleObject(pi.hProcess, 5000);
     _ = CloseHandle(pi.hProcess);
@@ -384,7 +391,7 @@ pub fn typeAt(zap: *Zap, pieces: []const []const u8) Typed {
     ClosePseudoConsole(pc); // ends the output stream, and so the reader
     reader.join();
     _ = CloseHandle(outRead);
-    return .{ .screen = stripEscapes(drain.text.items), .timedOut = timedOut };
+    return .{ .screen = stripEscapes(drain.text.items), .timedOut = timedOut, .code = code };
 }
 
 // drop CSI (ESC [ ... letter) and OSC (ESC ] ... BEL or ESC \) sequences and CRs
