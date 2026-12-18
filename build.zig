@@ -30,7 +30,9 @@ pub fn build(b: *std.Build) void {
     };
     exe.root_module.addCSourceFiles(.{
         .files = &replxxSources,
-        .flags = &.{ "-std=c++20", "-O2", "-DREPLXX_STATIC" },
+        // replxx keeps bold and underline as extra bits in a ReplxxColor, which
+        // the sanitizer's enum check takes for a bad value and stops on
+        .flags = &.{ "-std=c++20", "-O2", "-DREPLXX_STATIC", "-fno-sanitize=enum" },
     });
     exe.root_module.addIncludePath(b.path("vendor/replxx/include"));
 
