@@ -31,6 +31,32 @@ zig build -Doptimize=ReleaseFast   # -> zig-out/bin/zap.exe
 
 The [replxx](https://github.com/AmokHuginnsson/replxx) line-editing library is vendored in `vendor/replxx` (BSD license) — no other dependencies.
 
+## Testing
+
+```sh
+zig build test    # unit tests: seconds, any OS
+zig build e2e     # end-to-end tests against the built zap.exe: Windows only
+zig build check -Dtarget=x86_64-windows   # compile everything, run nothing (from Linux or macOS)
+```
+
+CI runs the first two on Windows for every push (`.github/workflows/ci.yml`).
+
+| Layer | Where | What it checks |
+|---|---|---|
+| Unit | `test` blocks at the end of each file in `src/` | One function at a time: the tokenizer, quoting for `CreateProcessW` and for cmd.exe, frecency scoring, prompt and completion logic, the highlighter. Tests that need real files or processes skip themselves off Windows. |
+| End-to-end | `test/e2e/run.zig` | The real `zap.exe`, as a user sees it: output, exit codes, files, pipes that must not hang, arguments arriving intact in a `.cmd`, two shells sharing the `z` database. |
+
+Off Windows the unit tests link against `src/testing/fake_win32.zig`, a stand-in for the few kernel32 calls they reach, so the logic can be checked anywhere.
+
+When you fix a bug, add the case that would have caught it. An end-to-end case is a few lines:
+
+```zig
+s.begin("a quoted path may end in a backslash");
+s.prints(&z, "probe args \"C:\\Program Files\\\" next", "[C:\\Program Files\\]\n[next]\n");
+```
+
+`probe` is a small helper program (`test/e2e/probe.zig`) that the tests run through zap: it prints the arguments it received, writes or reads a given amount of data, or exits with a given code.
+
 ## Use as your Windows Terminal default
 
 Add a profile to `settings.json`:

@@ -65,3 +65,29 @@ export fn GetFileAttributesW(path: [*:0]const u16) callconv(.c) u32 {
     _ = path;
     return 0xFFFFFFFF;
 }
+
+// ... and none can be made: only here so that code which may create a folder
+// links; the tests never rely on it
+export fn CreateDirectoryW(path: [*:0]const u16, attrs: ?*anyopaque) callconv(.c) i32 {
+    _ = path;
+    _ = attrs;
+    return 0;
+}
+
+// ... so no search finds anything either
+export fn FindFirstFileW(pattern: [*:0]const u16, data: *anyopaque) callconv(.c) ?*anyopaque {
+    _ = pattern;
+    _ = data;
+    return @ptrFromInt(std.math.maxInt(usize)); // INVALID_HANDLE_VALUE
+}
+
+export fn FindNextFileW(h: ?*anyopaque, data: *anyopaque) callconv(.c) i32 {
+    _ = h;
+    _ = data;
+    return 0;
+}
+
+export fn FindClose(h: ?*anyopaque) callconv(.c) i32 {
+    _ = h;
+    return 1;
+}
