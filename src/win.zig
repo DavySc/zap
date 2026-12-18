@@ -25,6 +25,9 @@ pub const FILE_END: DWORD = 2;
 pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: DWORD = 4;
 pub const CP_UTF8: DWORD = 65001;
 pub const COMPUTER_NAME_DNS_HOSTNAME: DWORD = 1;
+pub const CTRL_C_EVENT: DWORD = 0;
+pub const HANDLE_FLAG_INHERIT: DWORD = 1;
+pub const ERROR_BAD_ARGUMENTS: DWORD = 160;
 
 pub const STD_INPUT_HANDLE: DWORD = @bitCast(@as(i32, -10));
 pub const STD_OUTPUT_HANDLE: DWORD = @bitCast(@as(i32, -11));
@@ -79,7 +82,11 @@ pub const WIN32_FIND_DATAW = extern struct {
     cAlternateFileName: [14]u16,
 };
 
-pub extern "kernel32" fn CreatePipe(outRead: *HANDLE, outWrite: *HANDLE, attrs: *SECURITY_ATTRIBUTES, size: DWORD) BOOL;
+pub extern "kernel32" fn CreatePipe(outRead: *HANDLE, outWrite: *HANDLE, attrs: ?*SECURITY_ATTRIBUTES, size: DWORD) BOOL;
+extern "kernel32" fn GetHandleInformation(h: HANDLE, flags: *DWORD) BOOL;
+extern "kernel32" fn SetHandleInformation(h: HANDLE, mask: DWORD, flags: DWORD) BOOL;
+extern "kernel32" fn SetLastError(code: DWORD) void;
+extern "kernel32" fn GetSystemDirectoryW(buf: [*]u16, size: DWORD) DWORD;
 pub extern "kernel32" fn GetLastError() DWORD;
 extern "kernel32" fn GetStdHandle(nStdHandle: DWORD) HANDLE;
 extern "kernel32" fn GetCommandLineW() [*:0]u16;
@@ -282,7 +289,10 @@ pub const FindIter = struct {
 };
 
 pub fn spawn(exe: []const u8, argv: []const []const u8, hIn: HANDLE, hOut: HANDLE, hErr: HANDLE, alloc: std.mem.Allocator) ?PROCESS_INFORMATION {
-    const cl = buildCmdline(exe, argv, alloc) catch return null;
+    const cl = buildCmdline(exe, argv, alloc) catch {
+        SetLastError(ERROR_BAD_ARGUMENTS);
+        return null;
+    };
     defer alloc.free(cl);
     const clW = utf8ToUtf16Z(cl) catch return null;
     defer alloc.free(clW);
@@ -293,9 +303,37 @@ pub fn spawn(exe: []const u8, argv: []const []const u8, hIn: HANDLE, hOut: HANDL
     si.hStdOutput = hOut;
     si.hStdError = hErr;
     var pi = std.mem.zeroes(PROCESS_INFORMATION);
+    // the child may inherit its three std handles and nothing else of ours
+    // that we can help: mark them for this one call, then put them back
+    const std3 = [_]HANDLE{ hIn, hOut, hErr };
+    var marked = [_]bool{ false, false, false };
+    for (std3, 0..) |h, i| marked[i] = makeInheritable(h);
     const ok = CreateProcessW(null, clW.ptr, null, null, TRUE, 0, null, null, &si, &pi);
-    if (ok == 0) return null;
+    const err = GetLastError();
+    for (std3, 0..) |h, i| {
+        if (marked[i]) _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+    }
+    if (ok == 0) {
+        SetLastError(err); // the caller reports it
+        return null;
+    }
     return pi;
+}
+
+// true when the handle was not inheritable before and now is
+fn makeInheritable(h: HANDLE) bool {
+    if (h == null or h == INVALID_HANDLE_VALUE) return false;
+    var flags: DWORD = 0;
+    if (GetHandleInformation(h, &flags) == 0) return false;
+    if (flags & HANDLE_FLAG_INHERIT != 0) return false;
+    return SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) != 0;
+}
+
+fn systemDir(alloc: std.mem.Allocator) ?[]u8 {
+    var buf: [300]u16 = undefined;
+    const n = GetSystemDirectoryW(&buf, buf.len);
+    if (n == 0 or n >= buf.len) return null;
+    return utf16ToUtf8(buf[0..n], alloc) catch null;
 }
 
 fn buildCmdline(exe: []const u8, argv: []const []const u8, alloc: std.mem.Allocator) ![]u8 {
@@ -307,14 +345,72 @@ fn buildCmdline(exe: []const u8, argv: []const []const u8, alloc: std.mem.Alloca
     const noRunnableExt = !isBatch and !std.mem.endsWith(u8, lower, ".exe") and
         !std.mem.endsWith(u8, lower, ".com");
     const viaCmd = isBatch or noRunnableExt;
-    if (viaCmd) out.appendSlice("cmd.exe /c \"");
+    if (viaCmd) {
+        // cmd.exe parses the line itself, with rules of its own, before the
+        // script sees any argument. Full path so that a cmd.exe sitting in the
+        // current folder is never picked up; /v:off keeps `!` literal; cmd
+        // strips the outer pair of quotes around the whole command.
+        if (systemDir(alloc)) |dir| {
+            defer alloc.free(dir);
+            out.append('"');
+            out.appendSlice(dir);
+            out.appendSlice("\\cmd.exe\"");
+        } else out.appendSlice("cmd.exe");
+        out.appendSlice(" /e:on /v:off /d /c \"");
+        try appendCmdArg(&out, exe, true);
+        for (argv[1..]) |arg| {
+            out.append(' ');
+            try appendCmdArg(&out, arg, false);
+        }
+        out.append('"');
+        return try alloc.dupe(u8, out.slice());
+    }
     out.appendSlice(quoteArg(exe, alloc));
     for (argv[1..]) |arg| {
         out.append(' ');
         out.appendSlice(quoteArg(arg, alloc));
     }
-    if (viaCmd) out.append('"');
     return try alloc.dupe(u8, out.slice());
+}
+
+// One argument for a command line that cmd.exe will parse. Anything that is
+// not plainly harmless goes inside double quotes, where cmd leaves & | < > ^
+// ( ) alone. Two things still act inside quotes: a quote, written doubled so
+// cmd stays in its quoted state (the C runtime reads "" as one quote), and
+// %, which would expand a variable. `%cd:~,%` expands to nothing, so putting
+// `%%cd:~,` in front of each % breaks every %NAME% pair and leaves the % itself.
+// A line break cannot be written at all: cmd would end the command there.
+fn appendCmdArg(out: *List(u8), arg: []const u8, forceQuote: bool) !void {
+    if (std.mem.indexOfAny(u8, arg, "\r\n") != null) return error.UnrepresentableArgument;
+    // a trailing backslash is quoted too: a script that wraps the argument in
+    // quotes itself ("%~1") would otherwise have its closing quote escaped
+    var quote = forceQuote or arg.len == 0 or arg[arg.len - 1] == '\\';
+    for (arg) |c| {
+        const plain = std.ascii.isAlphanumeric(c) or c >= 0x80 or
+            std.mem.indexOfScalar(u8, "#$*+-./:?@\\_", c) != null;
+        if (!plain) quote = true;
+    }
+    if (quote) out.append('"');
+    var bs: usize = 0;
+    for (arg) |c| {
+        if (c == '\\') {
+            bs += 1;
+        } else {
+            if (c == '"') {
+                // backslashes before a quote are doubled so they stay literal
+                appendNTimes(out, '\\', bs);
+                out.append('"');
+            } else if (c == '%') {
+                out.appendSlice("%%cd:~,");
+            }
+            bs = 0;
+        }
+        out.append(c);
+    }
+    if (quote) {
+        appendNTimes(out, '\\', bs);
+        out.append('"');
+    }
 }
 
 fn quoteArg(arg: []const u8, alloc: std.mem.Allocator) []u8 {
@@ -360,8 +456,19 @@ pub fn nowUnixSec() i64 {
     return @intCast(t / 10_000_000 - 11644473600);
 }
 
+// A handler routine, not SetConsoleCtrlHandler(null, TRUE): that form sets an
+// "ignore Ctrl-C" attribute which child processes inherit, leaving them
+// impossible to interrupt. Handler routines are per-process, so children keep
+// the default behaviour and die on Ctrl-C while the shell survives.
+fn swallowCtrlC(ctrl: DWORD) callconv(.c) BOOL {
+    return if (ctrl == CTRL_C_EVENT) TRUE else FALSE;
+}
+
 pub fn ignoreCtrlC() void {
-    _ = SetConsoleCtrlHandler(null, TRUE);
+    // clear an ignore attribute inherited from whatever launched us, so our
+    // own children start out interruptible
+    _ = SetConsoleCtrlHandler(null, FALSE);
+    _ = SetConsoleCtrlHandler(&swallowCtrlC, TRUE);
 }
 
 // --- UTF-8 <-> UTF-16 (hand-rolled: no std.unicode API churn) ------------------

@@ -206,18 +206,45 @@ fn hasExeExt(p: []const u8) bool {
     return false;
 }
 
-const CachePair = struct { name: []u8, path: []const u8 };
+const CachePair = struct { name: []u8, path: []const u8, isPath: bool };
 var resolveCache: List(CachePair) = .{};
 
-pub fn resolveCommand(name: []const u8) []const u8 {
+// Forget every answer that may no longer hold: "not found", and anything
+// looked up relative to the current folder. Called before a line runs, so a
+// command installed or built since, or a `cd`, is picked up; the highlighter
+// keeps using the cached answers between lines, where probing the disk on
+// each keystroke would be wasteful.
+pub fn forgetStale() void {
+    var w: usize = 0;
     for (resolveCache.slice()) |p| {
-        if (std.ascii.eqlIgnoreCase(p.name, name)) return p.path;
+        if (p.path.len == 0 or p.isPath) {
+            a.free(p.name);
+            continue;
+        }
+        resolveCache.items[w] = p;
+        w += 1;
+    }
+    resolveCache.len = w;
+}
+
+pub fn resolveCommand(name: []const u8) []const u8 {
+    // a name with a folder or drive in it depends on the current folder
+    const isPath = std.mem.indexOfAny(u8, name, "/\\") != null or
+        (name.len > 2 and name[1] == ':');
+
+    for (resolveCache.slice(), 0..) |p, i| {
+        if (!std.ascii.eqlIgnoreCase(p.name, name)) continue;
+        // a hit must still be on disk, else look again
+        // (path-like entries only live until the next line runs)
+        if (p.path.len == 0 or p.isPath or win.fileExists(p.path, a)) return p.path;
+        a.free(p.name);
+        resolveCache.items[i] = resolveCache.items[resolveCache.len - 1];
+        resolveCache.len -= 1;
+        break;
     }
 
     var found: []const u8 = "";
-    if (std.mem.indexOfAny(u8, name, "/\\") != null or
-        (name.len > 2 and name[1] == ':'))
-    {
+    if (isPath) {
         // explicit path: a runnable extension first, then the bare file
         if (hasExeExt(name) and win.fileExists(name, a)) found = name;
         if (found.len == 0 and !hasExeExt(name)) {
@@ -257,7 +284,9 @@ pub fn resolveCommand(name: []const u8) []const u8 {
             }
         }
     }
-    resolveCache.append(.{ .name = a.dupe(u8, name) catch unreachable, .path = found });
+    // `found` may be the caller's own buffer; the cache outlives it
+    if (found.len != 0 and found.ptr == name.ptr) found = a.dupe(u8, name) catch unreachable;
+    resolveCache.append(.{ .name = a.dupe(u8, name) catch unreachable, .path = found, .isPath = isPath });
     return found;
 }
 
@@ -304,8 +333,6 @@ pub fn pathCommandNames() []const []u8 {
 
 // --- process spawning -------------------------------------------------------------
 
-const kInherit = win.SECURITY_ATTRIBUTES{ .nLength = @sizeOf(win.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = win.TRUE };
-
 fn openReadFile(p: []const u8) win.HANDLE {
     return win.openReadEx(p, a, true) orelse win.INVALID_HANDLE_VALUE;
 }
@@ -321,6 +348,7 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
         return 2;
     }
     if (pr.stages.len == 0) return 0;
+    forgetStale();
 
     const first = pr.stages.slice()[0];
     if (pr.stages.len == 1 and builtins.isBuiltin(first.argv.slice()[0])) {
@@ -370,7 +398,10 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
         var nextWrite: win.HANDLE = null;
         var hOut: win.HANDLE = undefined;
         if (i + 1 < pr.stages.len) {
-            if (win.CreatePipe(&nextRead, &nextWrite, @constCast(&kInherit), 0) == 0) {
+            // not inheritable: win.spawn marks just the ends a child is given.
+            // A writer that also inherited the read end of its own pipe would
+            // never see the pipe break when its reader exits, and would hang.
+            if (win.CreatePipe(&nextRead, &nextWrite, null, 0) == 0) {
                 const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));
                 errSink.print("zap: pipe creation failed\n", .{});
                 if (i > 0 and prevRead != null) _ = win.CloseHandle(prevRead);
@@ -406,8 +437,8 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
         const closeIn = (i > 0) or (s.inFile.len != 0 and i == 0);
         const closeOut = (i + 1 < pr.stages.len) or (s.outFile.len != 0);
         if (closeIn and hIn != null) _ = win.CloseHandle(hIn);
+        // (covers nextWrite, which is hOut whenever there is a next stage)
         if (closeOut and hOut != null) _ = win.CloseHandle(hOut);
-        if (nextWrite != null) _ = win.CloseHandle(nextWrite);
 
         if (spawned == null) {
             const errSink = Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE));

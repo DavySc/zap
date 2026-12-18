@@ -60,7 +60,8 @@ pub fn record(path: []const u8) void {
 }
 
 fn score(e: Entry, now: i64) f64 {
-    const ageDays: f64 = @floatFromInt(now - e.last);
+    const ageSec: f64 = @floatFromInt(now - e.last);
+    const ageDays = ageSec / 86400.0;
     const count: f64 = @floatFromInt(e.count);
     return count * @exp(-ageDays / 14.0); // ~half-weight every ~10 days
 }
