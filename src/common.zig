@@ -6,10 +6,13 @@ pub const a = std.heap.c_allocator; // libc is linked (replxx), so this is avail
 
 // paths that survive the whole session, computed lazily and cached
 fn envCached(comptime name: [:0]const u8) []const u8 {
+    // `key` ties this struct to `name`: without it every name would share
+    // one struct, and so one cached value
     const S = struct {
+        const key = name;
         var value: ?[]u8 = null;
     };
-    if (S.value == null) S.value = win.envVar(name, a) orelse (a.dupe(u8, "") catch unreachable);
+    if (S.value == null) S.value = win.envVar(S.key, a) orelse (a.dupe(u8, "") catch unreachable);
     return S.value.?;
 }
 
@@ -306,7 +309,6 @@ test "hasAnyChar: true when any byte of the set occurs" {
 // both return. In the shell historyFile() runs first, so homeDir() answers
 // with %LOCALAPPDATA%. Remove the skip once each name has its own cache.
 test "envCached: every variable has its own cached value" {
-    if (true) return error.SkipZigTest;
     try testing.expect(win.setEnv("ZAP_TEST_COMMON_ONE", "first", a));
     defer _ = win.setEnv("ZAP_TEST_COMMON_ONE", null, a);
     try testing.expect(win.setEnv("ZAP_TEST_COMMON_TWO", "second", a));

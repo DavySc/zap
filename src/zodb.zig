@@ -64,7 +64,7 @@ fn save() void {
 fn visit(list: *List(Entry), path: []const u8, now: i64) void {
     for (list.slice()) |*e| {
         if (std.ascii.eqlIgnoreCase(e.path, path)) {
-            e.count += 1;
+            e.count +|= 1;
             e.last = now;
             return;
         }
@@ -98,7 +98,8 @@ pub fn forget(path: []const u8) void {
 }
 
 fn score(e: Entry, now: i64) f64 {
-    const ageSec: f64 = @floatFromInt(now - e.last);
+    // as floats: a damaged line may hold any time, and must not overflow
+    const ageSec = @as(f64, @floatFromInt(now)) - @as(f64, @floatFromInt(e.last));
     const ageDays = ageSec / 86400.0;
     const count: f64 = @floatFromInt(e.count);
     return count * @exp(-ageDays / 14.0); // ~half-weight every ~10 days
@@ -381,7 +382,6 @@ test "score: older is always lower, more visits always higher" {
 // undefined behaviour in ReleaseFast, on every `z`. Remove the skip once the
 // age is computed without overflow (as a float, or with a saturating minus).
 test "score: a time far outside any real date does not overflow" {
-    if (true) return error.SkipZigTest;
     try testing.expectEqual(@as(f64, 0), score(entry(1, std.math.minInt(i64), "x"), t0));
     var list = List(Entry){};
     parse("1\t-9223372036854775808\tC:\\broken\n2\t1799999999\tC:\\fine\n", &list);

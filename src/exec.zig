@@ -37,20 +37,18 @@ fn expandVars(s: []const u8) []u8 {
             out.appendSlice(s[pos..]);
             return out.slice();
         };
-        if (end == pct + 1) {
-            // "%%"
-            out.appendSlice(s[pos .. end + 1]);
-            pos = end + 1;
-            continue;
-        }
         const name = s[pct + 1 .. end];
         out.appendSlice(s[pos..pct]);
-        if (win.envVar(name, a)) |val| {
+        const known = if (name.len == 0) null else win.envVar(name, a);
+        if (known) |val| {
             out.appendSlice(val);
+            pos = end + 1;
         } else {
-            out.appendSlice(s[pct .. end + 1]); // unknown: literal
+            // unknown: this % is just a %, and the next one may open a real
+            // name ("50% off %SALE%"), as in cmd.exe
+            out.append('%');
+            pos = pct + 1;
         }
-        pos = end + 1;
     }
     out.appendSlice(s[pos..]);
     return out.slice();
@@ -177,7 +175,14 @@ pub fn parseLine(line: []const u8) ParseResult {
             },
         }
     }
-    if (cur.argv.len != 0) r.stages.append(cur);
+    if (cur.argv.len != 0) {
+        r.stages.append(cur);
+    } else if (slice.len != 0 and slice[slice.len - 1].t == .pipe) {
+        // "echo hi |": a pipe into nothing
+        r.ok = false;
+        r.err = "unexpected '|'";
+        return r;
+    }
     return r;
 }
 
@@ -700,7 +705,6 @@ test "parseLine: a pipe with no command after it is an error" {
     // BUG: "echo hi |" is accepted and runs as plain "echo hi": the stage
     // after the last pipe is never required to exist, unlike the one before
     // the first ("| more" is an error). Remove the skip once that is fixed.
-    if (true) return error.SkipZigTest;
     try expectParseError("echo hi |", "unexpected '|'");
     try expectParseError("a | b | ", "unexpected '|'");
 }
@@ -888,8 +892,9 @@ test "expandVars: %% stays %%" {
     try testing.expectEqualStrings("100%%", expandVars("100%%"));
     try testing.expectEqualStrings("a%%b", expandVars("a%%b"));
     try testing.expectEqualStrings("%%%%", expandVars("%%%%"));
-    // the pair is skipped as a unit: it does not open a name
-    try testing.expectEqualStrings("%%ZAP_TEST_A%", expandVars("%%ZAP_TEST_A%"));
+    // each % of the pair is on its own, so the second can still open a name
+    // (cmd.exe at a prompt does the same)
+    try testing.expectEqualStrings("%alpha", expandVars("%%ZAP_TEST_A%"));
     try testing.expectEqualStrings("%%alpha", expandVars("%%%ZAP_TEST_A%"));
     try testing.expectEqualStrings("alpha%%", expandVars("%ZAP_TEST_A%%%"));
 }
@@ -924,7 +929,6 @@ test "expandVars: a stray % before a variable does not hide it" {
     // "name" ` off ` is unknown and stays literal, and the scan resumes after
     // the second % - so the real variable is left unexpanded ("...%ZAP_TEST_A%"
     // comes out as typed). cmd.exe expands it. Remove the skip once fixed.
-    if (true) return error.SkipZigTest;
     try testing.expect(win.setEnv("ZAP_TEST_A", "alpha", a));
     defer _ = win.setEnv("ZAP_TEST_A", null, a);
     try testing.expectEqualStrings("50% off alpha", expandVars("50% off %ZAP_TEST_A%"));
