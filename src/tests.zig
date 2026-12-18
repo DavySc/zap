@@ -11,6 +11,7 @@ test {
     _ = @import("exec.zig");
     _ = @import("builtins.zig");
     _ = @import("zodb.zig");
+    _ = @import("abbr.zig");
     _ = @import("prompt.zig");
     _ = @import("completer.zig");
     _ = @import("main.zig");

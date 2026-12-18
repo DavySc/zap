@@ -99,7 +99,7 @@ fn addPathMatches(dirPart: []const u8, prefix: []const u8) void {
 
 // The word the cursor is in, found the way the tokenizer splits the line:
 // quotes group (and are not part of the word), `|` starts a new command.
-const Word = struct {
+pub const Word = struct {
     start: usize, // byte offset of the word in the line, its quote included
     contextLen: usize, // code points from there to the end of the line
     text: []const u8, // the word without its quotes
@@ -108,7 +108,7 @@ const Word = struct {
 };
 
 // null when the line ends outside a word; `text` lives in cbArena
-fn currentWord(line: []const u8) ?Word {
+pub fn currentWord(line: []const u8) ?Word {
     var word = List(u8){};
     defer if (word.items.len != 0) a.free(word.items);
     var wordStart: ?usize = null;
