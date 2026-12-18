@@ -39,4 +39,23 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     b.installArtifact(exe);
+
+    // zig build test: unit tests, on any host (see src/tests.zig)
+    const unit = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const test_step = b.step("test", "Run the unit tests");
+    test_step.dependOn(&b.addRunArtifact(unit).step);
+
+    // zig build check [-Dtarget=x86_64-windows]: compile everything, run
+    // nothing. From another OS this is how to see that the Windows-only
+    // tests still compile.
+    const check_step = b.step("check", "Compile zap and its tests without running them");
+    check_step.dependOn(&exe.step);
+    check_step.dependOn(&unit.step);
 }

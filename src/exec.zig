@@ -509,3 +509,20 @@ fn builtinIntoPipe(argv: []const []const u8, pipe: win.HANDLE) void {
 pub fn lastError() win.DWORD {
     return win.GetLastError();
 }
+
+// --- tests -------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn expectWords(line: []const u8, want: []const []const u8) !void {
+    var pr = parseLine(line);
+    try testing.expect(pr.ok);
+    try testing.expectEqual(@as(usize, 1), pr.stages.len);
+    const got = pr.stages.slice()[0].argv.slice();
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+}
+
+test "parseLine: a trailing backslash inside quotes closes the quote" {
+    try expectWords("cd \"C:\\Program Files\\\"", &.{ "cd", "C:\\Program Files\\" });
+}
