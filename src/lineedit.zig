@@ -112,29 +112,44 @@ fn rxOf(userData: ?*anyopaque) *Rx {
 
 // --- suggestions -----------------------------------------------------------------
 
-// replxx shows the one hint from `contextLen` code points on, in `color`, and
+// What replxx was last told, and for which line. replxx asks again only when
+// the line changes, so this is what is on screen; the accept keys take it
+// from here rather than work out a suggestion nobody has seen.
+var hintLine: []u8 = &.{};
+var hintText: ?[]u8 = null;
+
+// replxx shows the one hint from `contextLen` code points on, in grey, and
 // only asks while the cursor is at the end of the line.
-fn hintCb(input: [*:0]const u8, hints: *replxx.Hints, contextLen: *c_int, color: *c_int, _: ?*anyopaque) callconv(.c) void {
+fn hintCb(input: [*:0]const u8, hints: *replxx.Hints, contextLen: *c_int, _: *c_int, _: ?*anyopaque) callconv(.c) void {
     const line = std.mem.span(input);
+    a.free(hintLine);
+    hintLine = a.dupe(u8, line) catch unreachable;
+    if (hintText) |t| a.free(t);
+    hintText = null;
     const s = suggest.suggest(line) orelse return;
+    hintText = a.dupe(u8, s) catch unreachable;
     const z = common.dupZ(s);
     defer a.free(z); // replxx copies it
     replxx.replxx_add_hint(hints, z.ptr);
     contextLen.* = @intCast(codePoints(line));
-    color.* = replxx.COLOR_GRAY;
 }
 
 // the suggestion on show, if any: there is none unless the cursor is at the end
 fn shownSuggestion(e: Editing) ?[]const u8 {
     if (e.cursor != e.line.len) return null;
-    return suggest.suggest(e.line);
+    if (!std.mem.eql(u8, e.line, hintLine)) return null;
+    return hintText;
+}
+
+// Put the accepted text on the line. The move to the end changes nothing by
+// then, but lets replxx do what it does after any edit.
+fn accept(rx: *Rx, text: []const u8) Result {
+    setLine(rx, text, text.len);
+    return replxx.replxx_invoke(rx, replxx.ACTION_MOVE_CURSOR_TO_END_OF_LINE, 0);
 }
 
 fn acceptOr(rx: *Rx, action: c_int, code: c_int) Result {
-    if (shownSuggestion(editing(rx))) |s| {
-        setLine(rx, s, s.len);
-        return replxx.ACTION_RESULT_CONTINUE;
-    }
+    if (shownSuggestion(editing(rx))) |s| return accept(rx, s);
     return replxx.replxx_invoke(rx, action, @bitCast(code));
 }
 
@@ -150,9 +165,10 @@ fn acceptWord(code: c_int, userData: ?*anyopaque) callconv(.c) Result {
     const rx = rxOf(userData);
     const e = editing(rx);
     if (shownSuggestion(e)) |s| {
-        const upTo = suggest.nextWord(e.line, s);
-        setLine(rx, upTo, upTo.len);
-        return replxx.ACTION_RESULT_CONTINUE;
+        // e.line is replxx's buffer: copy before replxx is called again
+        const upTo = a.dupe(u8, suggest.nextWord(e.line, s)) catch unreachable;
+        defer a.free(upTo);
+        return accept(rx, upTo);
     }
     return replxx.replxx_invoke(rx, replxx.ACTION_MOVE_CURSOR_ONE_WORD_RIGHT, @bitCast(code));
 }

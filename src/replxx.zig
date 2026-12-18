@@ -44,7 +44,9 @@ pub const ACTION_INSERT_CHARACTER: c_int = 0;
 pub const ACTION_MOVE_CURSOR_TO_END_OF_LINE: c_int = 15;
 pub const ACTION_MOVE_CURSOR_ONE_WORD_RIGHT: c_int = 17;
 pub const ACTION_MOVE_CURSOR_RIGHT: c_int = 21;
-pub const ACTION_COMMIT_LINE: c_int = 52;
+// replxx.h leaves two actions out of the list on Windows, so from here on the
+// numbers are two lower than on other systems
+pub const ACTION_COMMIT_LINE: c_int = 50;
 
 pub const ActionResult = c_int;
 pub const ACTION_RESULT_CONTINUE: ActionResult = 0;

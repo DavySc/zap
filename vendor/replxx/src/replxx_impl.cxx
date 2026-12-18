@@ -1792,7 +1792,13 @@ Replxx::ACTION_RESULT Replxx::ReplxxImpl::abort_line( char32_t keyCode_ ) {
 	// so we don't display the next prompt over the previous input line
 	_pos = _data.length(); // pass _data.length() as _pos for EOL
 	_lastRefreshTime = 0;
-	refresh_line( _refreshSkipped ? HINT_ACTION::REGENERATE : HINT_ACTION::TRIM );
+	// zap: redraw the input when it is out of date (a skipped refresh, or a key
+	// handler changed the line), then paint it without the hint; upstream
+	// regenerated here, which left the hint on screen for good
+	if ( _refreshSkipped || _modifiedState ) {
+		render( HINT_ACTION::REGENERATE );
+	}
+	refresh_line( HINT_ACTION::TRIM );
 	if ( keyCode_ == Replxx::KEY::control( 'C' ) ) {
 		_terminal.write8( "^C\r\n", 4 );
 	}
@@ -1834,7 +1840,13 @@ Replxx::ACTION_RESULT Replxx::ReplxxImpl::commit_line( char32_t ) {
 	// so we don't display the next prompt over the previous input line
 	_pos = _data.length(); // pass _data.length() as _pos for EOL
 	_lastRefreshTime = 0;
-	refresh_line( _refreshSkipped ? HINT_ACTION::REGENERATE : HINT_ACTION::TRIM );
+	// zap: redraw the input when it is out of date (a skipped refresh, or a key
+	// handler changed the line), then paint it without the hint; upstream
+	// regenerated here, which left the hint on screen for good
+	if ( _refreshSkipped || _modifiedState ) {
+		render( HINT_ACTION::REGENERATE );
+	}
+	refresh_line( HINT_ACTION::TRIM );
 	_history.commit_index();
 	_history.drop_last();
 	return ( Replxx::ACTION_RESULT::RETURN );
