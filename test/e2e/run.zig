@@ -260,6 +260,50 @@ pub fn main() void {
         s.eq("keep.txt", "keep\nagain\n", h.readFile(keep));
     }
 
+    s.begin("2> sends the errors to a file, 2>&1 where the output goes (was: a file named &1)");
+    {
+        const err = h.fmt("{s}\\err.txt", .{work});
+        s.prints(&z, "probe both 2> err.txt", "out\n");
+        s.eq("err.txt", "err\n", h.readFile(err));
+        s.code(0, z.line("probe both > both.txt 2>&1"));
+        s.eq("both.txt", "out\nerr\n", h.readFile(h.fmt("{s}\\both.txt", .{work})));
+        s.prints(&z, "probe both 2>&1 | probe cat", "out\nerr\n");
+        s.prints(&z, "probe both 2>nul", "out\n");
+        s.prints(&z, "probe both 2>/dev/null", "out\n");
+        const r = z.line("probe both 2>nul >&2");
+        s.eq("both outputs thrown away", "", r.out);
+        s.truth("no file named &1", !h.exists(h.fmt("{s}\\&1", .{work})));
+    }
+
+    s.begin("a > in the middle of a pipeline writes its file");
+    {
+        s.code(0, z.line("probe both > mid.txt | probe cat"));
+        s.eq("mid.txt", "out\n", h.readFile(h.fmt("{s}\\mid.txt", .{work})));
+        s.code(0, z.line("echo hi > midecho.txt | probe cat"));
+        s.eq("midecho.txt", "hi\n", h.readFile(h.fmt("{s}\\midecho.txt", .{work})));
+    }
+
+    // --- lists -------------------------------------------------------------------------
+
+    s.begin("&& runs the next command after a success (was: passed on as arguments)");
+    {
+        s.prints(&z, "cd there && .\\tool", "tool-ran\n");
+        const r = z.line("probe exit 3 && echo no");
+        s.code(3, r);
+        s.eq("stdout", "", r.out);
+        s.prints(&z, "cd nosuchfolder && echo no || echo yes", "cd: no such directory: nosuchfolder\nyes\n");
+    }
+
+    s.begin("; runs the next command either way");
+    s.prints(&z, "probe exit 3 ; echo yes", "yes\n");
+
+    s.begin("a list with an error in it runs nothing");
+    {
+        const r = z.line("echo no &&");
+        s.code(2, r);
+        s.eq("stdout", "", r.out);
+    }
+
     s.begin("< on a builtin is refused");
     s.code(2, z.line("echo x < out.txt"));
 
@@ -379,6 +423,33 @@ pub fn main() void {
         const t = h.typeAt(&z, &.{ "echo dropped >> ctrlc.txt", h.key.ctrlC, "echo kept >> ctrlc.txt", h.key.enter });
         s.truth("zap left when told to", !t.timedOut);
         s.eq("ctrlc.txt", "kept\n", h.readFile(h.fmt("{s}\\ctrlc.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: Ctrl-C again and again does not close zap (was: closed on the second)");
+    {
+        const c = h.key.ctrlC;
+        const t = h.typeAt(&z, &.{ "one", c, "two", c, c, c, "echo alive >> ctrlc2.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("ctrlc2.txt", "alive\n", h.readFile(h.fmt("{s}\\ctrlc2.txt", .{work})));
+    }
+
+    s.begin("typed at a terminal: a line is in the history when the window is closed (was: lost)");
+    {
+        h.typeThenClose(&z, &.{ "echo closed-on > closed.txt", h.key.enter });
+        s.has("history.txt", "\necho closed-on > closed.txt\n", h.readFile(h.fmt("{s}\\zap\\history.txt", .{appdata})));
+    }
+
+    s.begin("typed at a terminal: npm run takes a script from package.json (was: a file)");
+    {
+        h.writeFile(h.fmt("{s}\\bin\\npm.cmd", .{root}), "@echo npm-got %*\r\n");
+        h.makeDir(h.fmt("{s}\\here\\dist", .{work}));
+        h.writeFile(h.fmt("{s}\\here\\package.json", .{work}), "{\"scripts\":{\"deploy\":\"\",\"dev\":\"vite\"}}");
+        // the suggestion first: later on the history has a line that fits
+        var t = h.typeAt(&z, &.{ "cd here", h.key.enter, "npm run d", h.key.right, " > dev.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("the suggestion", "npm-got run dev\n", h.readFile(h.fmt("{s}\\here\\dev.txt", .{work})));
+        t = h.typeAt(&z, &.{ "cd here", h.key.enter, "npm run dep", h.key.tab, " > deploy.txt", h.key.enter });
+        s.eq("Tab", "npm-got run deploy\n", h.readFile(h.fmt("{s}\\here\\deploy.txt", .{work})));
     }
 
     s.begin("typed at a terminal: the prompt shows the folder");

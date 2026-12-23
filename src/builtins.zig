@@ -202,7 +202,7 @@ const helpText =
     \\zap (zig) — a small fast shell
     \\
     \\builtins: cd [-]  z [query]  ls [-a]  echo  pwd  clear  abbr [name text]  exit [code]  help
-    \\operators: |  <  >  >>
+    \\operators: |  <  >  >>  2>  2>&1  &&  ||  ;
     \\keys: Tab complete  Ctrl-R history search  Ctrl-C cancel line
     \\vars: %NAME% expands from the environment
     \\
@@ -509,7 +509,7 @@ test "helpText: the whole text" {
     try testing.expectEqualStrings("zap (zig) \xE2\x80\x94 a small fast shell\n" ++
         "\n" ++
         "builtins: cd [-]  z [query]  ls [-a]  echo  pwd  clear  abbr [name text]  exit [code]  help\n" ++
-        "operators: |  <  >  >>\n" ++
+        "operators: |  <  >  >>  2>  2>&1  &&  ||  ;\n" ++
         "keys: Tab complete  Ctrl-R history search  Ctrl-C cancel line\n" ++
         "vars: %NAME% expands from the environment\n", helpText);
 }

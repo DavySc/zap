@@ -7,6 +7,7 @@ const common = @import("common.zig");
 const abbr = @import("abbr.zig");
 const suggest = @import("suggest.zig");
 const completer = @import("completer.zig");
+const pathindex = @import("pathindex.zig");
 const highlight = @import("highlight.zig");
 
 const a = common.a;
@@ -38,6 +39,8 @@ pub fn setup(rx: *Rx) void {
     // an abbreviation expands when the word is finished
     bind(rx, ' ', expandThenInsert);
     bind(rx, '|', expandThenInsert);
+    bind(rx, ';', expandThenInsert);
+    bind(rx, '&', expandThenInsert);
     bind(rx, '<', expandThenInsert);
     bind(rx, '>', expandThenInsert);
     bind(rx, replxx.KEY_ENTER, expandThenCommit);
@@ -49,6 +52,7 @@ pub fn beforePrompt() void {
     suggest.newPrompt();
     highlight.newPrompt();
     completer.newPrompt();
+    pathindex.refresh();
 }
 
 // Call with each line that goes into the history.

@@ -9,6 +9,7 @@ const replxx = @import("replxx.zig");
 const builtins = @import("builtins.zig");
 const exec = @import("exec.zig");
 const abbr = @import("abbr.zig");
+const syntax = @import("syntax.zig");
 
 // fish's default theme on the 16 terminal colours
 pub const commandColor: c_int = replxx.COLOR_BRIGHTBLUE;
@@ -39,7 +40,7 @@ pub fn runnable(name: []const u8, asTyped: bool) bool {
     // `exit` is the shell's own, though not in the builtin table
     if (builtins.isBuiltin(name) or common.ciEql(name, "exit")) return true;
     if (asTyped and abbr.find(name) != null) return true;
-    return exec.resolveCommand(name).len != 0;
+    return exec.isCommand(name);
 }
 
 fn onDisk(path: []const u8) bool {
@@ -128,10 +129,7 @@ fn isCont(b: u8) bool {
     return b & 0xC0 == 0x80;
 }
 
-// same as exec.endsWord
-fn endsWord(line: []const u8, at: usize) bool {
-    return at >= line.len or std.mem.indexOfScalar(u8, " \t\r|<>", line[at]) != null;
-}
+const endsWord = syntax.endsWord;
 
 // The word's text with %NAME% replaced, as exec.expandVars does it; null when
 // it is too long to look up. With `colors`, the references that stand outside
@@ -235,25 +233,18 @@ pub fn paint(line: []const u8, colors: []c_int, checks: Checks) void {
     var redirect: enum { none, in, out } = .none; // the next word is its file
     while (i < line.len) {
         const c = line[i];
-        if (c == ' ' or c == '\t' or c == '\r') {
+        if (syntax.isBlank(c)) {
             i += 1;
             cp += 1;
             continue;
         }
-        if (c == '|') {
-            colors[cp] = pipeColor;
-            wantCommand = true;
-            redirect = .none;
-            i += 1;
-            cp += 1;
-            continue;
-        }
-        if (c == '<' or c == '>') {
-            colors[cp] = redirectionColor;
-            redirect = if (c == '<') .in else .out;
-            // the second > of >> comes round as one more of the same
-            i += 1;
-            cp += 1;
+        if (syntax.operatorAt(line, i, true)) |op| {
+            const col = if (op.op == .stray) errorColor else if (op.startsCommand()) pipeColor else redirectionColor;
+            @memset(colors[cp..][0..op.len], col);
+            if (op.startsCommand()) wantCommand = true;
+            redirect = if (!op.takesFile()) .none else if (op.op == .in) .in else .out;
+            i += op.len;
+            cp += op.len;
             continue;
         }
 
@@ -407,6 +398,15 @@ fn expectCallback(line: [:0]const u8, want: []const c_int) !void {
     callback(line.ptr, &buf, @intCast(want.len), null);
     try testing.expectEqualSlices(c_int, want, buf[0..want.len]);
     try testing.expectEqual(o, buf[want.len]);
+}
+
+test "paint: && || and ; start a new command, a & on its own is an error" {
+    try expectPaint("cd;cd", &.{ E, E, E, E, E }); // one word
+    try expectPaint("cd; cd", &.{ K, K, G, o, K, K });
+    try expectPaint("cd && git", &.{ K, K, o, G, G, o, K, K, K });
+    try expectPaint("cd||cd", &.{ K, K, G, G, K, K });
+    try expectPaint("git &", &.{ K, K, K, o, E });
+    try expectPaint("cd 2>&1", &.{ K, K, o, D, D, D, D });
 }
 
 test "paint: a command that can run is bright blue" {

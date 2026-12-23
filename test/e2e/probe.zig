@@ -8,6 +8,7 @@
 //   probe spew <bytes>       write that many bytes to stdout; exit 9 if the pipe breaks
 //   probe first              read one chunk of stdin, print "got", exit (reader that leaves early)
 //   probe cat                copy stdin to stdout
+//   probe both               write "out" to stdout and "err" to stderr
 //   probe exit <code>        exit with that code
 //   probe sleep <ms>         wait
 const std = @import("std");
@@ -24,6 +25,7 @@ extern "shell32" fn CommandLineToArgvW(line: [*:0]const u16, count: *i32) callco
 
 const stdin_id: u32 = @bitCast(@as(i32, -10));
 const stdout_id: u32 = @bitCast(@as(i32, -11));
+const stderr_id: u32 = @bitCast(@as(i32, -12));
 
 fn out(bytes: []const u8) bool {
     var off: usize = 0;
@@ -55,6 +57,12 @@ pub fn main() void {
     var argBuf: [8192]u8 = undefined;
     const arg: []const u8 = if (count > 2) utf8(argv[2], &argBuf) else "";
 
+    if (std.mem.eql(u8, mode, "both")) {
+        _ = out("out\n");
+        var n: u32 = 0;
+        _ = WriteFile(GetStdHandle(stderr_id), "err\n", 4, &n, null);
+        ExitProcess(0);
+    }
     if (std.mem.eql(u8, mode, "args")) {
         for (2..count) |i| {
             var buf: [8192]u8 = undefined;

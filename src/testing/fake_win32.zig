@@ -66,6 +66,23 @@ export fn GetFileAttributesW(path: [*:0]const u16) callconv(.c) u32 {
     return 0xFFFFFFFF;
 }
 
+export fn GetFileAttributesExW(path: [*:0]const u16, level: u32, data: *anyopaque) callconv(.c) i32 {
+    _ = path;
+    _ = level;
+    _ = data;
+    return 0;
+}
+
+// every drive is a fixed disk
+export fn GetDriveTypeW(root: [*:0]const u16) callconv(.c) u32 {
+    _ = root;
+    return 3;
+}
+
+export fn Sleep(ms: u32) callconv(.c) void {
+    _ = ms;
+}
+
 // ... and none can be made: only here so that code which may create a folder
 // links; the tests never rely on it
 export fn CreateDirectoryW(path: [*:0]const u16, attrs: ?*anyopaque) callconv(.c) i32 {

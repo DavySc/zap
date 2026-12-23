@@ -9,8 +9,10 @@ A tiny custom Windows shell written in **Zig**. **Starts in ~14 ms** (Windows Po
 - **Suggestions as you type**, as in fish — the newest history line that starts with what you typed is shown in grey, but only if it still makes sense here (the command exists, a `cd` target is a folder). With no history to go by, the one completion that fits is offered. **→**, **End**, **Ctrl-F** or **Ctrl-E** take it all; **Alt-→**, **Ctrl-→** or **Alt-F** take one word
 - **Abbreviations**, as in fish — `abbr -a gco git checkout`, then typing `gco` and Space (or Enter, `|`, `<`, `>`) turns it into `git checkout` on the line, so the history holds the real command. Put the word in quotes to keep it as typed. `abbr -a -p anywhere` for ones that also expand as arguments; `abbr -e`, `-r`, `-s`, `-l`, `-q` to erase, rename, show, list and query
 - **Tab completion** — command names for the first word, file paths for the rest (folders only after `cd` and `z`), `%NAME%` for variables. A match at the start of the name comes before one that only differs in case, and that before one in the middle
-- **Persistent history** with **Ctrl-R** incremental search (`%LOCALAPPDATA%\zap\history.txt`)
-- **Pipes and redirection** — `|`, `<`, `>`, `>>`
+- **It knows your tools** — `npm run` completes the scripts in `package.json`, `git switch` and friends your branches, `dotnet run --project` the project files, and npm, pnpm, yarn, bun, npx, git, dotnet, vite and claude their subcommands and options. All of it is read from files; no program is started
+- **Persistent history**, saved as each line is entered, with **Ctrl-R** incremental search (`%LOCALAPPDATA%\zap\history.txt`)
+- **Pipes and redirection** — `|`, `<`, `>`, `>>`, `2>`, `2>>`, `2>&1`
+- **Lists** — `a && b` runs b if a succeeded, `a || b` if it failed, `a ; b` either way. A `;` inside a word is text, so `-p:Defines=A;B` needs no quotes
 - **`z <query>`** — frecency directory jumping (frequency × recency decay), learns as you `cd`
 - **Syntax highlighting as you type** — commands blue, what cannot be run red, arguments cyan, quotes yellow, pipes green, redirections bright cyan, `%VARIABLES%` magenta, and a path that exists is underlined
 - **`%VAR%` expansion** — cmd.exe-style environment variables
@@ -79,7 +81,7 @@ Add a profile to `settings.json`:
 
 | File | Purpose |
 |---|---|
-| `%LOCALAPPDATA%\zap\history.txt` | command history (max 5000) |
+| `%LOCALAPPDATA%\zap\history.txt` | command history (the newest 5000 lines are used) |
 | `%LOCALAPPDATA%\zap\abbr.txt` | abbreviations, shared by every zap (`name`, `command` or `anywhere`, expansion — tab-separated) |
 | `%LOCALAPPDATA%\zap\dirs.db` | `z` frecency database (`count  last-visit  path`) |
 
@@ -87,7 +89,8 @@ Add a profile to `settings.json`:
 
 - Zig across seven small modules in `src/` — replxx handles line editing (via hand-written C bindings), everything else is hand-rolled: quote-aware tokenizer, `CreateProcessW` pipe chaining, PATH resolution cache, frecency scorer, UTF-8↔UTF-16 conversion.
 - The prompt never spawns a process: the git branch comes from a file read of `.git/HEAD`, cached per directory.
-- Out of scope by design: `&&` chaining, scripting constructs, aliases. Everything unknown is an external command.
+- Whether a word is a command is answered from a list of PATH's folders kept in memory, made on a thread at the start and again when a folder changes. What runs is still looked up on disk.
+- Out of scope by design: running in the background (`&`), scripting constructs, aliases. Everything unknown is an external command.
 - Numbers vs the original C++ implementation (measured Dec 2026): startup 14 ms vs 31 ms, binary 1.4 MB vs 3.7 MB.
 
 ## Legacy
