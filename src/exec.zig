@@ -108,6 +108,7 @@ pub fn parseList(line: []const u8) ParsedList {
         if (syntax.operatorAt(line, i, true)) |op| {
             toks.append(.{ .op = op });
             i += op.len;
+            if (op.takesFile() and i < line.len and line[i] == '&') return .fail("only 1 or 2 can follow '>&'");
             continue;
         }
         // accumulate a word; quotes toggle inside and are not stored
@@ -218,6 +219,8 @@ pub fn parseList(line: []const u8) ParsedList {
     }
     if (cur.argv.len != 0) {
         pipeline.stages.append(cur);
+    } else if ((cur.files.len != 0 or cur.inFile.len != 0) and (pipeline.stages.len != 0 or list.items.len != 0)) {
+        return .fail("missing command before the redirection"); // "echo hi && > f"
     } else if (slice.len != 0 and slice[slice.len - 1] == .op) {
         // "echo hi |": a pipe into nothing. A ; may end a line.
         switch (slice[slice.len - 1].op.op) {
@@ -813,6 +816,11 @@ test "parseList: a list with a hole in it is an error, and nothing of it runs" {
     try testing.expectEqualStrings("unexpected ';'", listText("a ; ; b"));
     try testing.expectEqualStrings("missing command after '&&'", listText("a &&"));
     try testing.expectEqualStrings("missing command after '||'", listText("a || "));
+    try testing.expectEqualStrings("missing command before the redirection", listText("a && > f"));
+    try testing.expectEqualStrings("missing command before the redirection", listText("a | > f"));
+    try testing.expectEqualStrings("only 1 or 2 can follow '>&'", listText("a >&f"));
+    try testing.expectEqualStrings("[a][b]", listText("a 2>&1;b"));
+    try testing.expect(std.mem.startsWith(u8, listText("npm run dev& code"), "'&' is not supported"));
     try testing.expectEqualStrings("unmatched quote", listText("a && echo \"b"));
     try testing.expect(std.mem.startsWith(u8, listText("npm run dev &"), "'&' is not supported"));
 }

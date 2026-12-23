@@ -24,6 +24,8 @@ pub const Want = struct {
     bins: bool = false, // programs in node_modules\.bin
     branches: enum { none, checkout, all } = .none,
     files: Files = .none,
+    // the folder an option such as --prefix names: only its package.json counts
+    dir: []const u8 = "",
 };
 
 // What `command` takes after `args`; `typed` is the word so far. null: not a
@@ -42,7 +44,7 @@ const tools = [_]Tool{
     .{ .name = "npm", .want = npm },
     .{ .name = "pnpm", .want = pnpm },
     .{ .name = "yarn", .want = pnpm },
-    .{ .name = "bun", .want = pnpm },
+    .{ .name = "bun", .want = bun },
     .{ .name = "npx", .want = npx },
     .{ .name = "dotnet", .want = dotnet },
     .{ .name = "claude", .want = claude },
@@ -67,6 +69,31 @@ fn isOneOf(word: []const u8, words: []const []const u8) bool {
         if (std.mem.eql(u8, word, w)) return true;
     }
     return false;
+}
+
+// how many words there are that are not options, nor the value of one
+fn positionals(args: []const []const u8, valued: []const []const u8) usize {
+    var n: usize = 0;
+    var rest = args;
+    while (verbAt(rest, valued)) |at| {
+        n += 1;
+        rest = rest[at + 1 ..];
+    }
+    return n;
+}
+
+// the value of the last of `options` in `args`, as "--x value" or "--x=value"
+fn valueOf(args: []const []const u8, options: []const []const u8) []const u8 {
+    var value: []const u8 = "";
+    for (args, 0..) |arg, i| {
+        for (options) |o| {
+            if (!std.mem.startsWith(u8, arg, o)) continue;
+            if (arg.len == o.len) {
+                if (i + 1 < args.len) value = args[i + 1];
+            } else if (arg[o.len] == '=') value = arg[o.len + 1 ..];
+        }
+    }
+    return value;
 }
 
 fn last(args: []const []const u8) []const u8 {
@@ -131,11 +158,14 @@ fn git(args: []const []const u8, typed: []const u8) ?Want {
         }
         return .{};
     }
+    // the name of a branch that is not there yet
+    if (isOneOf(verb, &.{ "switch", "checkout" }) and isOneOf(last(rest), &.{ "-b", "-B", "-c", "-C", "--create", "--orphan" })) return .{};
+    if (std.mem.eql(u8, verb, "branch") and rest.len == 0) return .{};
     if (isOneOf(verb, &.{ "switch", "checkout" })) return .{ .branches = .checkout, .files = if (verb[0] == 'c') .any else .none };
     if (isOneOf(verb, &.{ "merge", "rebase", "cherry-pick", "branch" })) return .{ .branches = .all };
     if (isOneOf(verb, &.{ "diff", "log", "show", "reset" })) return .{ .branches = .all, .files = .any };
     if (isOneOf(verb, &.{ "push", "pull", "fetch" })) {
-        return if (positionals(rest) == 0) .{ .words = &.{ "origin", "upstream" } } else .{ .branches = .checkout };
+        return if (positionals(rest, &.{}) == 0) .{ .words = &.{ "origin", "upstream" } } else .{ .branches = .checkout };
     }
     if (rest.len == 0) {
         if (std.mem.eql(u8, verb, "stash")) return .{ .words = &.{ "pop", "push", "list", "apply", "drop", "show", "clear" } };
@@ -146,14 +176,6 @@ fn git(args: []const []const u8, typed: []const u8) ?Want {
     return .{ .files = .any };
 }
 
-fn positionals(args: []const []const u8) usize {
-    var n: usize = 0;
-    for (args) |arg| {
-        if (!isOption(arg)) n += 1;
-    }
-    return n;
-}
-
 // --- npm and its relatives -------------------------------------------------------
 
 const npmVerbs = [_][]const u8{
@@ -161,27 +183,45 @@ const npmVerbs = [_][]const u8{
     "exec",  "list",    "view",   "create", "publish", "version", "link",   "pack",      "login",    "cache",
     "prune", "dedupe",  "config", "help",   "why",     "explain", "root",
 };
+// pnpm, yarn and bun
+const pnpmVerbs = [_][]const u8{
+    "run",      "add", "install", "remove",  "dlx",   "x",    "test", "start", "exec", "create", "init", "update",
+    "outdated", "why", "link",    "publish", "audit", "list", "help",
+};
 const npmFlags = [_][]const u8{ "--save-dev", "--global", "--force", "--legacy-peer-deps", "--workspace", "--workspaces", "--silent", "--production", "--version", "--help" };
 
 fn npm(args: []const []const u8, typed: []const u8) ?Want {
-    return node(args, typed, false);
+    return node(args, typed, false, .none);
 }
 
 // these run a script without `run` too
 fn pnpm(args: []const []const u8, typed: []const u8) ?Want {
-    return node(args, typed, true);
+    return node(args, typed, true, .none);
 }
 
-fn node(args: []const []const u8, typed: []const u8, scriptsAsVerbs: bool) ?Want {
+// ... and bun a file
+fn bun(args: []const []const u8, typed: []const u8) ?Want {
+    return node(args, typed, true, .any);
+}
+
+fn node(args: []const []const u8, typed: []const u8, scriptsAsVerbs: bool, runs: Files) ?Want {
     // what follows -- is the script's own business
     if (isOneOf("--", args)) return null;
-    const valued = [_][]const u8{ "--prefix", "--workspace", "-w", "-C", "--dir", "--filter", "--cwd" };
+    const valued = [_][]const u8{ "--prefix", "-C", "--dir", "--cwd", "--workspace", "-w", "--filter", "-F" };
+    // a workspace is often named after its folder; when it is not, there is no
+    // package.json there and so nothing wrong is offered
+    const dir = valueOf(args, &valued);
     if (isOneOf(last(args), &valued)) return null;
     if (isOption(typed)) return .{ .words = &npmFlags };
-    const at = verbAt(args, &valued) orelse return .{ .words = &npmVerbs, .scripts = scriptsAsVerbs };
+    const at = verbAt(args, &valued) orelse return .{
+        .words = if (scriptsAsVerbs) &pnpmVerbs else &npmVerbs,
+        .scripts = scriptsAsVerbs,
+        .files = runs,
+        .dir = dir,
+    };
     const isRun = isOneOf(args[at], &.{ "run", "run-script" });
-    if (isRun and positionals(args[at + 1 ..]) == 0) return .{ .scripts = true };
-    if (isOneOf(args[at], &.{ "exec", "x", "dlx" }) and positionals(args[at + 1 ..]) == 0) return .{ .bins = true };
+    if (isRun and positionals(args[at + 1 ..], &valued) == 0) return .{ .scripts = true, .files = runs, .dir = dir };
+    if (isOneOf(args[at], &.{ "exec", "x", "dlx" }) and positionals(args[at + 1 ..], &valued) == 0) return .{ .bins = true };
     return .{ .files = .any };
 }
 
@@ -230,7 +270,7 @@ fn dotnet(args: []const []const u8, typed: []const u8) ?Want {
     };
     const verb = args[at];
     const rest = args[at + 1 ..];
-    if (std.mem.eql(u8, verb, "watch") and positionals(rest) == 0) {
+    if (std.mem.eql(u8, verb, "watch") and positionals(rest, &valued) == 0) {
         if (isOption(typed)) return .{ .words = &(.{ "--no-hot-reload", "--non-interactive" } ++ dotnetFlags) };
         return .{ .words = &.{ "run", "test", "build" } };
     }
@@ -359,10 +399,22 @@ test "want: npm run takes a script, and what follows it anything" {
     try testing.expect(want("npm", &.{"run"}, "").?.scripts);
     try testing.expect(want("npm", &.{ "--silent", "run" }, "d").?.scripts);
     try testing.expect(!want("npm", &.{ "run", "dev" }, "").?.scripts);
+    try testing.expect(want("npm", &.{ "run", "-w", "web" }, "d").?.scripts);
+    try testing.expectEqualStrings("web", want("npm", &.{ "--prefix", "web", "run" }, "d").?.dir);
+    try testing.expectEqualStrings("web", want("npm", &.{ "--prefix=web", "run" }, "d").?.dir);
+    try testing.expectEqualStrings("", want("npm", &.{"run"}, "d").?.dir);
     try testing.expect(want("npm", &.{ "run", "dev", "--" }, "--h") == null);
     try testing.expect(!want("npm", &.{}, "d").?.scripts);
     try testing.expect(want("pnpm", &.{}, "d").?.scripts);
     try testing.expectEqual(Files.any, want("npm", &.{"install"}, "").?.files);
+}
+
+test "want: pnpm, yarn and bun have words of their own, and bun runs files" {
+    for ([_][]const u8{ "pnpm", "yarn", "bun" }) |tool| {
+        try testing.expect(isOneOf("add", want(tool, &.{}, "a").?.words));
+    }
+    try testing.expectEqual(Files.any, want("bun", &.{"run"}, "i").?.files);
+    try testing.expectEqual(Files.none, want("pnpm", &.{"run"}, "i").?.files);
 }
 
 test "want: npx takes a program, then what that program takes" {
@@ -381,6 +433,10 @@ test "want: git" {
     try testing.expectEqualStrings("origin", firstWord(want("git", &.{"push"}, "")));
     try testing.expect(want("git", &.{ "push", "-u", "origin" }, "").?.branches == .checkout);
     try testing.expect(want("git", &.{ "checkout", "--" }, "s") == null);
+    // a new branch has no name yet
+    try testing.expect(want("git", &.{ "checkout", "-b" }, "f").?.branches == .none);
+    try testing.expect(want("git", &.{"branch"}, "f").?.branches == .none);
+    try testing.expect(want("git", &.{ "branch", "-d" }, "f").?.branches == .all);
 }
 
 test "want: dotnet" {
@@ -391,6 +447,7 @@ test "want: dotnet" {
     try testing.expectEqualStrings("Debug", firstWord(want("dotnet", &.{ "build", "-c" }, "")));
     try testing.expectEqualStrings("--project", firstWord(want("dotnet", &.{"run"}, "--p")));
     try testing.expect(want("dotnet", &.{ "run", "--" }, "x") == null);
+    try testing.expectEqualStrings("run", firstWord(want("dotnet", &.{ "watch", "--project", "Api" }, "r")));
 }
 
 test "want: claude" {

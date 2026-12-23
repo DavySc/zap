@@ -40,8 +40,8 @@ pub fn isBlank(c: u8) bool {
 
 // The operator at line[i], which must be outside quotes; null when the byte
 // there is part of a word. `wordStart`: no word has begun yet. Some bytes are
-// operators only there: the 2 of "2>", and a ; or & on its own. In the middle
-// of a word those two are text, so that "-p:Defines=A;B" and a URL with & in
+// operators only there, such as the 2 of "2>". A ; or & with more of the word
+// on both sides is text, so that "-p:Defines=A;B" and a URL with & in
 // it need no quotes.
 pub fn operatorAt(line: []const u8, i: usize, wordStart: bool) ?Token {
     const next: u8 = if (i + 1 < line.len) line[i + 1] else 0;
@@ -49,9 +49,8 @@ pub fn operatorAt(line: []const u8, i: usize, wordStart: bool) ?Token {
         '|' => return if (next == '|') .{ .op = .orIf, .len = 2 } else .{ .op = .pipe, .len = 1 },
         '&' => {
             if (next == '&') return .{ .op = .andIf, .len = 2 };
-            if (wordStart and (next == 0 or isBlank(next) or std.mem.indexOfScalar(u8, "|<>;", next) != null))
-                return .{ .op = .stray, .len = 1 };
-            return null;
+            const ends = next == 0 or isBlank(next) or (wordStart and std.mem.indexOfScalar(u8, "|<>;", next) != null);
+            return if (ends) .{ .op = .stray, .len = 1 } else null;
         },
         ';' => return if (wordStart or next == 0 or isBlank(next)) .{ .op = .then, .len = 1 } else null,
         '<' => return .{ .op = .in, .len = 1 },
@@ -64,9 +63,14 @@ pub fn operatorAt(line: []const u8, i: usize, wordStart: bool) ?Token {
 // `at` is where the > is; the token starts at `start`
 fn redirection(line: []const u8, start: usize, at: usize, fd: u8) Token {
     if (at + 1 < line.len and line[at + 1] == '>') return .{ .op = .out, .len = at + 2 - start, .fd = fd, .append = true };
-    if (at + 2 < line.len and line[at + 1] == '&' and (line[at + 2] == '1' or line[at + 2] == '2') and endsWord(line, at + 3))
+    if (at + 2 < line.len and line[at + 1] == '&' and (line[at + 2] == '1' or line[at + 2] == '2') and endsNumber(line, at + 3))
         return .{ .op = .out, .len = at + 3 - start, .fd = fd, .dup = line[at + 2] - '0' };
     return .{ .op = .out, .len = at + 1 - start, .fd = fd };
+}
+
+// after the 1 of "2>&1" a ; or & is an operator even with text behind it
+fn endsNumber(line: []const u8, at: usize) bool {
+    return endsWord(line, at) or line[at] == ';' or line[at] == '&';
 }
 
 // Is a word over at `at` (a byte outside quotes, or the end of the line)?
@@ -95,7 +99,8 @@ test "operatorAt: pipes and lists" {
 test "operatorAt: ; and & inside a word are text, a & on its own is not" {
     try expectOp("a;b", 1, false, null);
     try expectOp("x?a=1&b=2", 5, false, null);
-    try expectOp("dev&", 3, false, null);
+    try expectOp("dev&", 3, false, .{ .op = .stray, .len = 1 });
+    try expectOp("dev& x", 3, false, .{ .op = .stray, .len = 1 });
     try expectOp("a &b", 2, true, null);
     try expectOp("a & b", 2, true, .{ .op = .stray, .len = 1 });
     try expectOp("a &", 2, true, .{ .op = .stray, .len = 1 });
@@ -111,6 +116,8 @@ test "operatorAt: redirections" {
     try expectOp("2>&1", 0, true, .{ .op = .out, .len = 4, .fd = 2, .dup = 1 });
     try expectOp(">&2 x", 0, true, .{ .op = .out, .len = 3, .dup = 2 });
     try expectOp("2>&1|x", 0, true, .{ .op = .out, .len = 4, .fd = 2, .dup = 1 });
+    try expectOp("2>&1;x", 0, true, .{ .op = .out, .len = 4, .fd = 2, .dup = 1 });
+    try expectOp("2>&12", 0, true, .{ .op = .out, .len = 2, .fd = 2 });
     // a digit that belongs to a word is not an output's number
     try expectOp("a2>x", 1, false, null);
     try expectOp("2", 0, true, null);

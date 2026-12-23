@@ -291,11 +291,12 @@ fn isNetworkPath(dir: []const u8) bool {
 // offered only when the typed name starts with one.
 //
 // `lead` is what comes before the path in the same word ("--project="), and
-// `worst` the worst tier to offer.
-const Paths = struct { lead: []const u8 = "", foldersOnly: bool = false, files: tools.Files = .any, worst: u8 = worstTier };
+// `from` the folder the line will be in by then, "" for the current one.
+const Paths = struct { lead: []const u8 = "", foldersOnly: bool = false, files: tools.Files = .any, from: []const u8 = "" };
 
 fn addPaths(sys: *const Sys, dirPart: []const u8, typed: []const u8, opt: Paths) void {
-    const dir = if (dirPart.len == 0) "." else expandVars(dirPart);
+    const named = if (dirPart.len == 0) "." else expandVars(dirPart);
+    const dir = if (opt.from.len == 0) named else under(cbArena.allocator(), opt.from, named);
     if (asYouType and isNetworkPath(dir)) return;
     const wantDot = typed.len != 0 and typed[0] == '.';
     const entries = folderEntries(sys, dir);
@@ -308,7 +309,7 @@ fn addPaths(sys: *const Sys, dirPart: []const u8, typed: []const u8, opt: Paths)
         if (!e.isDir and (opt.foldersOnly or !tools.fits(opt.files, e.name))) continue;
         if (!wantDot and e.name.len != 0 and e.name[0] == '.') continue;
         const tier = matchTier(typed, e.name) orelse continue;
-        if (tier > bestTier or tier > opt.worst) continue;
+        if (tier > bestTier) continue;
         const text = arenaConcat(&.{ opt.lead, dirPart, e.name, if (e.isDir) "\\" else "" });
         offer(.{ .text = text, .isDir = e.isDir }, tier);
     }
@@ -316,8 +317,9 @@ fn addPaths(sys: *const Sys, dirPart: []const u8, typed: []const u8, opt: Paths)
 
 // --- a tool's own words (see tools.zig)
 
-// Read from the project around the current folder, once per prompt.
+// Read from the project around `from`, once per prompt.
 const Project = struct {
+    from: []const u8 = "",
     scripts: ?[]const []const u8 = null,
     bins: ?[]const []const u8 = null,
     branches: ?[]const Branch = null,
@@ -332,7 +334,7 @@ const Nearest = struct { dir: []const u8, text: []const u8 };
 
 fn nearest(sys: *const Sys, name: []const u8) ?Nearest {
     const alloc = projectArena.allocator();
-    var dir = std.mem.trimEnd(u8, sys.currentDir(alloc), "\\/");
+    var dir = std.mem.trimEnd(u8, if (project.from.len != 0) project.from else sys.currentDir(alloc), "\\/");
     if (isNetworkPath(dir)) return null; // see addPaths
     while (dir.len != 0) {
         const path = std.mem.concat(alloc, u8, &.{ dir, "\\", name }) catch unreachable;
@@ -348,6 +350,33 @@ fn projectScripts(sys: *const Sys) []const []const u8 {
         project.scripts = if (manifest) |f| tools.scriptNames(projectArena.allocator(), f.text) else &.{};
     }
     return project.scripts.?;
+}
+
+// The scripts of the package in `dir`, which an option names.
+fn scriptsIn(sys: *const Sys, from: []const u8, dir: []const u8) []const []const u8 {
+    const alloc = cbArena.allocator();
+    const base = if (from.len != 0) from else sys.currentDir(alloc);
+    const path = under(alloc, base, expandVars(dir));
+    if (isNetworkPath(path)) return &.{};
+    const text = sys.readFile(std.mem.concat(alloc, u8, &.{ path, "\\package.json" }) catch unreachable, alloc) orelse return &.{};
+    return tools.scriptNames(alloc, text);
+}
+
+// The folder `cd target` leads to from `from`, spelled out.
+fn afterCd(sys: *const Sys, from: []const u8, target: []const u8) []const u8 {
+    const alloc = cbArena.allocator();
+    if (target.len == 0 or std.mem.eql(u8, target, "-")) return from; // not worth working out
+    const base = if (from.len != 0) from else sys.currentDir(alloc);
+    const path = under(alloc, base, expandVars(target));
+    // without "." and "..", so that the folders above it can be walked
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, path, "\\/");
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (!std.mem.eql(u8, part, "..")) parts.append(alloc, part) catch unreachable else if (parts.items.len > 1) _ = parts.pop();
+    }
+    if (isNetworkPath(path) or parts.items.len == 0 or parts.items[0].len != 2 or parts.items[0][1] != ':') return from;
+    return std.mem.join(alloc, "\\", parts.items) catch unreachable;
 }
 
 fn projectBins(sys: *const Sys) []const []const u8 {
@@ -375,13 +404,14 @@ fn projectBranches(sys: *const Sys) []const Branch {
     const alloc = projectArena.allocator();
     var out: std.ArrayList(Branch) = .empty;
     if (gitFolder(sys)) |dir| {
+        // the loose ones first: those are the branches worked on lately
+        addLooseRefs(sys, &out, dir, "refs/heads", 0);
         if (sys.readFile(std.mem.concat(alloc, u8, &.{ dir, "\\packed-refs" }) catch unreachable, alloc)) |text| {
             var lines = std.mem.splitScalar(u8, text, '\n');
             while (lines.next()) |line| {
                 if (tools.packedRef(line)) |ref| addBranch(&out, ref);
             }
         }
-        addLooseRefs(sys, &out, dir, "refs/heads", 0);
         addLooseRefs(sys, &out, dir, "refs/remotes", 0);
     }
     project.branches = out.items;
@@ -437,7 +467,8 @@ fn gitFolder(sys: *const Sys) ?[]const u8 {
 // `path` as seen from `dir`
 fn under(alloc: std.mem.Allocator, dir: []const u8, path: []const u8) []const u8 {
     const absolute = path.len != 0 and (path[0] == '\\' or path[0] == '/' or (path.len > 1 and path[1] == ':'));
-    return if (absolute) path else std.mem.concat(alloc, u8, &.{ dir, "\\", path }) catch unreachable;
+    // "C:\\" ends in one already
+    return if (absolute) path else std.mem.concat(alloc, u8, &.{ std.mem.trimEnd(u8, dir, "\\/"), "\\", path }) catch unreachable;
 }
 
 // Listed words must start with what is typed: "st" is on its way to "status",
@@ -448,12 +479,17 @@ fn offerWord(lead: []const u8, typed: []const u8, parts: []const []const u8, ran
     if (tier < worstTier) offer(.{ .text = if (lead.len == 0) text else arenaConcat(&.{ lead, text }), .isDir = false, .rank = rank }, tier);
 }
 
-fn addWanted(sys: *const Sys, w: tools.Want, lead: []const u8, typed: []const u8) void {
+fn addWanted(sys: *const Sys, w: tools.Want, from: []const u8, lead: []const u8, typed: []const u8) void {
+    if (!std.mem.eql(u8, project.from, from)) {
+        _ = projectArena.reset(.retain_capacity);
+        project = .{ .from = projectArena.allocator().dupe(u8, from) catch unreachable };
+    }
     var rank: usize = 0;
-    if (w.scripts) for (projectScripts(sys)) |name| {
+    const scripts = if (!w.scripts) &.{} else if (w.dir.len == 0) projectScripts(sys) else scriptsIn(sys, from, w.dir);
+    for (scripts) |name| {
         offerWord(lead, typed, &.{name}, rank);
         rank += 1;
-    };
+    }
     for (w.words) |name| {
         offerWord(lead, typed, &.{name}, rank);
         rank += 1;
@@ -485,6 +521,7 @@ const Spot = struct {
     kind: Kind, // of the word, or of the one that would start here
     command: []const u8, // the command an argument belongs to, "" if there is none yet
     args: []const []const u8 = &.{}, // the words between that command and this one
+    cds: []const []const u8 = &.{}, // where the `cd`s earlier in the line go
 };
 
 // `text`, `command` and `args` are allocated with `alloc`
@@ -498,6 +535,7 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
     var kind: Kind = .command;
     var command: []const u8 = "";
     var args: std.ArrayList([]const u8) = .empty;
+    var cds: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
         const c = line[i];
@@ -515,6 +553,7 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
             if (op) |o| {
                 if (o.startsCommand()) {
                     atCommand = true;
+                    if (o.op != .pipe and args.items.len != 0 and common.ciEql(command, "cd")) cds.append(alloc, args.items[0]) catch unreachable;
                     command = "";
                     args = .empty;
                 }
@@ -539,6 +578,7 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
         .kind = if (afterRedirect) .target else if (atCommand) .command else .argument,
         .command = command,
         .args = args.items,
+        .cds = cds.items,
     };
     const first = line[start];
     return .{
@@ -553,6 +593,7 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
         .kind = kind,
         .command = command,
         .args = args.items,
+        .cds = cds.items,
     };
 }
 
@@ -589,15 +630,22 @@ fn collect(sys: *const Sys, line: []const u8) Word {
         const eq = if (text.len > 1 and text[0] == '-') std.mem.indexOfScalar(u8, text, '=') else null;
         const lead = if (eq) |at| text[0 .. at + 1] else "";
         const value = text[lead.len..];
-        var opt = Paths{ .lead = lead };
+        // "cd web && npm run": in web
+        var from: []const u8 = "";
+        for (spot.cds) |target| from = afterCd(sys, from, target);
+        var opt = Paths{ .lead = lead, .from = from };
         if (spot.kind == .argument) {
             opt.foldersOnly = common.ciEql(spot.command, "cd") or common.ciEql(spot.command, "z");
             var args = spot.args;
             if (eq) |at| args = std.mem.concat(cbArena.allocator(), []const u8, &.{ args, &.{text[0..at]} }) catch unreachable;
-            if (tools.want(spot.command, args, value)) |wanted| {
-                addWanted(sys, wanted, lead, value);
+            if (tools.want(spot.command, args, value)) |answer| {
+                var wanted = answer;
+                if (w.openQuote != 0) wanted.words = &.{}; // a prompt for claude, say
+                // with a folder in it, it is a path after all: dotnet bin\app.dll
+                if (wanted.files == .none and wanted.branches == .none and
+                    (std.mem.indexOfAny(u8, value, "/\\") != null or std.mem.startsWith(u8, value, "."))) wanted.files = .any;
+                addWanted(sys, wanted, from, lead, value);
                 opt.files = wanted.files;
-                opt.worst = worstTier - 1;
             }
         }
         const split = if (std.mem.lastIndexOfAny(u8, value, "/\\")) |sep| sep + 1 else 0;
@@ -908,6 +956,7 @@ const fakeFolders = [_]FakeFolder{
     .{ .path = "My Documents\\", .entries = &fakeDocs },
     .{ .path = "empty\\", .entries = &.{} },
     .{ .path = "C:\\vite\\node_modules\\.bin", .entries = &.{ .{ .name = "vite" }, .{ .name = "vite.cmd" }, .{ .name = "vite.ps1" }, .{ .name = "tsc.cmd" } } },
+    .{ .path = "C:\\vite\\node_modules\\.bin\\", .entries = &.{.{ .name = "tsc.cmd" }} },
     .{ .path = "C:\\vite\\.git\\refs\\heads", .entries = &.{ .{ .name = "main" }, .{ .name = "feature", .isDir = true } } },
     .{ .path = "C:\\vite\\.git\\refs\\heads\\feature", .entries = &.{.{ .name = "cart" }} },
     .{ .path = "api\\", .entries = &.{ .{ .name = "Api.csproj" }, .{ .name = "Program.cs" }, .{ .name = "src", .isDir = true } } },
@@ -1242,10 +1291,9 @@ test "tools: a subcommand is not a file with those letters in it (was: git st ->
     try expectFirst("claude --c", "claude --continue");
 }
 
-test "tools: files where a tool takes files, but only those that start as typed" {
+test "tools: files where a tool takes files" {
     try expectTab("git add s", 1, &.{"src\\"});
-    try expectTab("git add doc", 3, &.{});
-    // other commands keep the match in the middle
+    try expectTab("git add doc", 3, &.{ "\"My Documents\\", "\"old-docs.txt\"" });
     try expectTab("code doc", 3, &.{ "\"My Documents\\", "\"old-docs.txt\"" });
 }
 
@@ -1272,6 +1320,22 @@ test "tools: npx offers what is in node_modules\\.bin" {
     defer inFolder("C:\\work");
     try expectTab("npx ", 0, &.{ "tsc", "vite" });
     try expectFirst("npx v", "npx vite");
+}
+
+test "tools: a word with a folder in it is a path, a quoted one no subcommand" {
+    try expectTab("dotnet src\\m", 5, &.{"src\\main.zig"});
+    try expectTab("claude \"s", 2, &.{});
+}
+
+test "tools: the folder a cd earlier in the line leads to, or an option names" {
+    inFolder("C:\\");
+    defer inFolder("C:\\work");
+    try expectFirst("cd vite && npm run d", "cd vite && npm run dev");
+    try expectFirst("cd C:\\work; cd ..\\vite\\src && npm run d", "cd C:\\work; cd ..\\vite\\src && npm run dev");
+    try expectFirst("npm --prefix vite run d", "npm --prefix vite run dev");
+    try expectFirst("npm --prefix nope run d", null);
+    try expectFirst("npm run d", null);
+    try expectTab("cd vite && ls node_modules\\.bin\\t", 19, &.{"node_modules\\.bin\\tsc.cmd"});
 }
 
 test "a value after = is completed for any command" {

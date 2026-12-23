@@ -121,6 +121,7 @@ const Scan = struct {
         self.fresh = null;
         if (self.index) |old| old.destroy();
         self.index = fresh;
+        merged.len = 0;
     }
 
     fn has(self: *Scan, lower: []const u8) bool {
@@ -193,10 +194,18 @@ pub fn has(name: []const u8) ?bool {
     return local.has(lower) or remote.has(lower);
 }
 
-// Every program's name without its extension. Valid until the next prompt.
+var merged: common.List([]const u8) = .{}; // both listings' names; empty: make it again
+
+// Every program's name without its extension, in no order and some twice.
+// Valid until the next question to this file.
 pub fn names() []const []const u8 {
     if (!begun or !ready()) return &.{};
-    return if (local.index) |x| x.names.slice() else &.{};
+    if (merged.len == 0) {
+        for ([_]*Scan{ &local, &remote }) |s| {
+            if (s.index) |x| merged.appendSlice(x.names.slice());
+        }
+    }
+    return merged.slice();
 }
 
 // for the tests: list these folders now, or (null) go back to not begun
@@ -208,6 +217,7 @@ pub fn useForTest(dirs: ?[]const []const u8) void {
         if (s.index) |x| x.destroy();
         s.* = .{};
     }
+    merged.len = 0;
     begun = false;
     if (dirs) |d| begin(d);
 }
