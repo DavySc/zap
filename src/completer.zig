@@ -7,6 +7,7 @@ const common = @import("common.zig");
 const builtins = @import("builtins.zig");
 const exec = @import("exec.zig");
 const abbr = @import("abbr.zig");
+const syntax = @import("syntax.zig");
 
 const List = common.List;
 const a = common.a;
@@ -319,20 +320,25 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
     var afterRedirect = false; // the next word is the file of a < or >
     var kind: Kind = .command;
     var command: []const u8 = "";
-    for (line, 0..) |c, i| {
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
         if (inQuote != 0) {
             if (c == inQuote) inQuote = 0 else word.append(c);
             continue;
         }
-        if (c == ' ' or c == '\t' or c == '|' or c == '<' or c == '>') {
+        const op = syntax.operatorAt(line, i, wordStart == null);
+        if (op != null or syntax.isBlank(c)) {
             if (wordStart != null and kind == .command) command = alloc.dupe(u8, word.slice()) catch unreachable;
             wordStart = null;
-            if (c == '|') {
-                atCommand = true;
-                afterRedirect = false;
-                command = "";
+            if (op) |o| {
+                if (o.startsCommand()) {
+                    atCommand = true;
+                    command = "";
+                }
+                afterRedirect = o.takesFile();
+                i += o.len - 1;
             }
-            if (c == '<' or c == '>') afterRedirect = true;
             continue;
         }
         if (wordStart == null) {

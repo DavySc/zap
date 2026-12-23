@@ -38,6 +38,8 @@ pub fn setup(rx: *Rx) void {
     // an abbreviation expands when the word is finished
     bind(rx, ' ', expandThenInsert);
     bind(rx, '|', expandThenInsert);
+    bind(rx, ';', expandThenInsert);
+    bind(rx, '&', expandThenInsert);
     bind(rx, '<', expandThenInsert);
     bind(rx, '>', expandThenInsert);
     bind(rx, replxx.KEY_ENTER, expandThenCommit);

@@ -8,23 +8,42 @@ const exec = @import("exec.zig");
 const completer = @import("completer.zig");
 const highlight = @import("highlight.zig");
 const lineedit = @import("lineedit.zig");
-const zodb = @import("zodb.zig");
+const syntax = @import("syntax.zig");
+const history = @import("history.zig");
 
 const Sink = common.Sink;
 
 // returns exit code; sets exitRequested when the user asked to leave
 fn runCommandLine(line: []const u8, exitRequested: *bool) i32 {
-    var pr = exec.parseLine(line);
-    if (!pr.ok) {
-        Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE)).print("zap: {s}\n", .{pr.err});
+    const list = exec.parseList(line);
+    if (!list.ok) {
+        Sink.fromHandle(win.stdHandle(win.STD_ERROR_HANDLE)).print("zap: {s}\n", .{list.err});
         return 2;
     }
-    if (pr.stages.len == 0) return 0;
-    if (exitRequest(&pr)) |code| {
-        exitRequested.* = true;
-        return code;
+    var rc: i32 = 0;
+    win.forgetInterrupt();
+    for (list.items.slice()) |*item| {
+        if (!runsAfter(item.join, rc)) continue;
+        if (exitRequest(&item.pipeline)) |code| {
+            exitRequested.* = true;
+            return code;
+        }
+        rc = exec.runStages(&item.pipeline, Sink.stdOut());
+        // Ctrl-C is meant for the whole line, not just the command it hit
+        if (win.wasInterrupted() or rc == endedByCtrlC) break;
     }
-    return exec.runStages(&pr, Sink.stdOut());
+    return rc;
+}
+
+const endedByCtrlC: i32 = @bitCast(@as(u32, 0xC000013A)); // STATUS_CONTROL_C_EXIT
+
+// Does the next command of a list run, when the last one that ran gave `rc`?
+fn runsAfter(join: exec.Join, rc: i32) bool {
+    return switch (join) {
+        .always => true,
+        .ifOk => rc == 0,
+        .ifFailed => rc != 0,
+    };
 }
 
 // `exit [code]` alone on its line leaves the shell: the code to leave with
@@ -122,7 +141,7 @@ pub fn main() u8 {
 // quotes literal, and a single quote itself goes in double quotes (%NAME% is
 // still expanded, as it is everywhere)
 fn appendQuoted(out: *common.List(u8), arg: []const u8) void {
-    if (arg.len != 0 and std.mem.indexOfAny(u8, arg, " \t\r\n|<>'\"") == null) {
+    if (arg.len != 0 and std.mem.indexOfAny(u8, arg, " \t\r\n|<>'\"") == null and !hasOperator(arg)) {
         out.appendSlice(arg);
         return;
     }
@@ -137,43 +156,55 @@ fn appendQuoted(out: *common.List(u8), arg: []const u8) void {
     out.append('\'');
 }
 
+// a word with && in it, or a ; or & where one would split the line
+fn hasOperator(arg: []const u8) bool {
+    for (0..arg.len) |i| {
+        if (syntax.operatorAt(arg, i, i == 0) != null) return true;
+    }
+    return false;
+}
+
 fn runInteractive() i32 {
     const rx = replxx.replxx_init();
     defer replxx.replxx_end(rx);
 
+    history.tidy();
+    // the size first: loading keeps no more than what is set by then
+    replxx.replxx_set_max_history_size(rx, history.maxEntries);
     const historyPath = common.dupZ(common.historyFile());
     _ = replxx.replxx_history_load(rx, historyPath.ptr);
-    replxx.replxx_set_max_history_size(rx, 5000);
     replxx.replxx_set_completion_callback(rx, completer.completionCb, null);
     replxx.replxx_set_highlighter_callback(rx, highlight.callback, null);
     replxx.replxx_set_word_break_characters(rx, " \t|<>'\"");
     lineedit.setup(rx);
 
     var arena = std.heap.ArenaAllocator.init(common.a);
-    var consecutiveNulls: usize = 0;
+    var endsInARow: usize = 0;
     while (true) {
         _ = arena.reset(.retain_capacity);
         lineedit.beforePrompt();
         const prompt = prompt_mod.makePrompt(arena.allocator());
         const raw = replxx.replxx_input(rx, prompt.ptr) orelse {
             Sink.stdOut().write("\n");
-            consecutiveNulls += 1;
-            if (consecutiveNulls >= 2) break; // Ctrl-C / Ctrl-D twice in a row -> leave
+            // Ctrl-C only drops the line: it is also how a program is stopped,
+            // and one press too many must not take the shell along
+            endsInARow = if (replxx.lineAborted()) 0 else endsInARow + 1;
+            if (endsInARow >= 2) break; // Ctrl-D twice in a row, or no more input
             continue;
         };
-        consecutiveNulls = 0;
+        endsInARow = 0;
         const line = common.trim(std.mem.span(raw));
         if (line.len == 0) continue;
         const lineZ = common.dupZ(line);
         replxx.replxx_history_add(rx, lineZ.ptr);
         lineedit.entered(line);
+        history.add(line); // now: a closed window gives no chance to do it later
         common.a.free(lineZ); // replxx copies into its own history
 
         var exitRequested = false;
         _ = runCommandLine(line, &exitRequested);
         if (exitRequested) break;
     }
-    _ = replxx.replxx_history_save(rx, common.dupZ(common.historyFile()).ptr);
     return 0;
 }
 
@@ -291,6 +322,26 @@ test "runCommandLine: other lines run and never ask to leave" {
     try testing.expectEqual(@as(i32, 4), oneShot("\"%ComSpec%\" /c exit 4"));
 }
 
+test "runCommandLine: && || and ; decide what runs" {
+    if (!testing_helpers.onWindows) return error.SkipZigTest;
+    const cases = .{
+        .{ "exit 3", 3 },                                        .{ "\"%ComSpec%\" /c exit 0 && exit 5", 5 },
+        .{ "\"%ComSpec%\" /c exit 4 && exit 5", 4 },             .{ "\"%ComSpec%\" /c exit 4 || exit 5", 5 },
+        .{ "\"%ComSpec%\" /c exit 0 || exit 5", 0 },             .{ "\"%ComSpec%\" /c exit 4 ; exit 6", 6 },
+        .{ "\"%ComSpec%\" /c exit 4 && exit 5 || exit 7", 7 }, .{ "\"%ComSpec%\" /c exit 4 && exit 5 ; exit 8", 8 },
+    };
+    inline for (cases) |c| {
+        var asked = false;
+        try testing.expectEqual(@as(i32, c[1]), runCommandLine(c[0], &asked));
+    }
+}
+
+test "runsAfter" {
+    try testing.expect(runsAfter(.always, 1) and runsAfter(.always, 0));
+    try testing.expect(runsAfter(.ifOk, 0) and !runsAfter(.ifOk, 1));
+    try testing.expect(!runsAfter(.ifFailed, 0) and runsAfter(.ifFailed, -1));
+}
+
 // --- exitCode
 
 test "exitCode: the low byte of the code" {
@@ -331,7 +382,7 @@ fn expectQuoted(arg: []const u8, want: []const u8) !void {
     try testing.expectEqual(@as(usize, 1), stage.argv.len);
     try testing.expectEqualStrings(arg, stage.argv.slice()[0]);
     try testing.expectEqualStrings("", stage.inFile);
-    try testing.expectEqualStrings("", stage.outFile);
+    try testing.expectEqualStrings("", stage.outFile());
 }
 
 test "appendQuoted: a plain word is written as it is" {
@@ -371,6 +422,15 @@ test "appendQuoted: operators are text inside single quotes" {
     try expectQuoted("a|b", "'a|b'");
     try expectQuoted("2>&1", "'2>&1'");
     try expectQuoted("x<y>z", "'x<y>z'");
+}
+
+test "appendQuoted: a word that would split the line is quoted" {
+    try expectQuoted("&&", "'&&'");
+    try expectQuoted("a||b", "'a||b'");
+    try expectQuoted("&", "'&'");
+    try expectQuoted(";", "';'");
+    try expectQuoted("a;", "'a;'");
+    try expectQuoted("A;B", "A;B");
 }
 
 test "appendQuoted: double quotes are text inside single quotes" {

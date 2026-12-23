@@ -67,6 +67,14 @@ pub const KeyPressFn = *const fn (code: c_int, userData: ?*anyopaque) callconv(.
 pub const HighlighterFn = *const fn (input: [*:0]const u8, colors: [*]c_int, size: c_int, userData: ?*anyopaque) callconv(.c) void;
 pub const CompletionFn = *const fn (input: [*:0]const u8, completions: *Completions, contextLen: *c_int, userData: ?*anyopaque) callconv(.c) void;
 
+// Why replxx_input just returned null: Ctrl-C (true), or Ctrl-D or the end of
+// the input. Ask before anything else calls into the C library.
+pub fn lineAborted() bool {
+    return _errno().* == EAGAIN;
+}
+extern "c" fn _errno() *c_int;
+const EAGAIN: c_int = 11;
+
 pub extern fn replxx_init() *Replxx;
 pub extern fn replxx_end(rx: *Replxx) void;
 pub extern fn replxx_input(rx: *Replxx, prompt: [*:0]const u8) ?[*:0]const u8;
@@ -76,7 +84,6 @@ pub extern fn replxx_set_word_break_characters(rx: *Replxx, wordBreakers: [*:0]c
 pub extern fn replxx_set_max_history_size(rx: *Replxx, len: c_int) void;
 pub extern fn replxx_history_add(rx: *Replxx, line: [*:0]const u8) void;
 pub extern fn replxx_history_load(rx: *Replxx, filename: [*:0]const u8) c_int;
-pub extern fn replxx_history_save(rx: *Replxx, filename: [*:0]const u8) c_int;
 pub extern fn replxx_add_completion(completions: *Completions, str: [*:0]const u8) void;
 pub extern fn replxx_add_color_completion(completions: *Completions, str: [*:0]const u8, color: c_int) void;
 pub extern fn replxx_set_hint_callback(rx: *Replxx, fn_: HintFn, userData: ?*anyopaque) void;

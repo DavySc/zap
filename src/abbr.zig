@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const win = @import("win.zig");
 const common = @import("common.zig");
+const syntax = @import("syntax.zig");
 const completer = @import("completer.zig");
 
 const List = common.List;
@@ -215,15 +216,10 @@ pub fn names() []const []const u8 {
 
 pub const Expanded = struct { text: []u8, cursor: usize };
 
-// what a word may be followed by: the same bytes that end one in parseLine
-fn endsWord(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '|' or c == '<' or c == '>';
-}
-
 fn expandIn(list: []const Abbr, line: []const u8, cursor: usize) ?Expanded {
     if (cursor > line.len) return null;
     // in the middle of a word: the user is still editing it
-    if (cursor < line.len and !endsWord(line[cursor])) return null;
+    if (!syntax.endsWord(line, cursor)) return null;
     const w = completer.currentWord(line[0..cursor]) orelse return null;
     const typed = line[w.start..cursor];
     // a quote anywhere in the word means "take this literally"

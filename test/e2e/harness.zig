@@ -329,6 +329,16 @@ pub const Typed = struct {
 // is handled before the next arrives; then `exit`. A piece is text or one of
 // the `key` constants.
 pub fn typeAt(zap: *Zap, pieces: []const []const u8) Typed {
+    return typeWith(zap, pieces, false);
+}
+
+// The same, but instead of `exit` the terminal goes away with zap in it, as
+// when its window or pane is closed.
+pub fn typeThenClose(zap: *Zap, pieces: []const []const u8) void {
+    _ = typeWith(zap, pieces, true);
+}
+
+fn typeWith(zap: *Zap, pieces: []const []const u8, close: bool) Typed {
     var inRead: HANDLE = null;
     var inWrite: HANDLE = null;
     var outRead: HANDLE = null;
@@ -378,7 +388,9 @@ pub fn typeAt(zap: *Zap, pieces: []const []const u8) Typed {
         sleep(250);
     }
     var n: DWORD = 0;
-    _ = WriteFile(inWrite, "exit\r", 5, &n, null);
+    if (close) {
+        _ = TerminateJobObject(job, 99);
+    } else _ = WriteFile(inWrite, "exit\r", 5, &n, null);
 
     const timedOut = WaitForSingleObject(pi.hProcess, defaultTimeoutMs) == WAIT_TIMEOUT;
     var code: DWORD = 0;

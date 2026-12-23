@@ -3,28 +3,60 @@ const std = @import("std");
 const win = @import("win.zig");
 const common = @import("common.zig");
 const builtins = @import("builtins.zig");
+const syntax = @import("syntax.zig");
 
 const List = common.List;
 const Sink = common.Sink;
 const a = common.a;
 
-const breakChars = " \t|<>'\"";
+// where an output of a stage goes: where it would go anyway (the terminal or
+// the pipe for .out, the terminal for .err), or one of the stage's files
+pub const Fd = union(enum) { out, err, file: usize };
+const OutFile = struct { path: []const u8, append: bool };
 
 pub const Stage = struct {
     argv: List([]const u8) = .{},
     inFile: []const u8 = "",
-    outFile: []const u8 = "",
-    append: bool = false,
+    // every file named after a >, in order: each is made or emptied, even
+    // when a later one takes over the output
+    files: List(OutFile) = .{},
+    out: Fd = .out,
+    err: Fd = .err,
+
+    // the file the output goes to, "" when there is none
+    pub fn outFile(self: *const Stage) []const u8 {
+        return if (self.out == .file) self.files.slice()[self.out.file].path else "";
+    }
+
+    pub fn appends(self: *const Stage) bool {
+        return self.out == .file and self.files.slice()[self.out.file].append;
+    }
 };
 
+// one pipeline
 pub const ParseResult = struct {
     stages: List(Stage) = .{},
     ok: bool = true,
     err: []const u8 = "",
 };
 
-const TokType = enum { word, pipe, lt, gt, gtgt };
-const Tok = struct { t: TokType, text: []u8 = "" };
+// Pipelines joined by && || and ;
+pub const Join = enum { always, ifOk, ifFailed };
+pub const ListItem = struct {
+    join: Join, // when it runs, given how the one before it ended
+    pipeline: ParseResult,
+};
+pub const ParsedList = struct {
+    items: List(ListItem) = .{},
+    ok: bool = true,
+    err: []const u8 = "",
+
+    fn fail(msg: []const u8) ParsedList {
+        return .{ .ok = false, .err = msg };
+    }
+};
+
+const Tok = union(enum) { word: []u8, op: syntax.Token };
 
 // replace %NAME% occurrences with environment values (cmd.exe style);
 // unknown names are left as literal text
@@ -54,38 +86,27 @@ fn expandVars(s: []const u8) []u8 {
     return out.slice();
 }
 
-fn endsWord(line: []const u8, at: usize) bool {
-    return at >= line.len or std.mem.indexOfScalar(u8, " \t\r|<>", line[at]) != null;
+// One pipeline; a line that holds more than one is an error here.
+pub fn parseLine(line: []const u8) ParseResult {
+    const list = parseList(line);
+    if (!list.ok) return .{ .ok = false, .err = list.err };
+    if (list.items.len == 0) return .{};
+    if (list.items.len > 1) return .{ .ok = false, .err = "more than one command" };
+    return list.items.slice()[0].pipeline;
 }
 
-pub fn parseLine(line: []const u8) ParseResult {
-    var r = ParseResult{};
+pub fn parseList(line: []const u8) ParsedList {
     var toks = List(Tok){};
     var i: usize = 0;
     while (i < line.len) {
         const c = line[i];
-        if (c == ' ' or c == '\t' or c == '\r') {
+        if (syntax.isBlank(c)) {
             i += 1;
             continue;
         }
-        if (c == '|') {
-            toks.append(.{ .t = .pipe });
-            i += 1;
-            continue;
-        }
-        if (c == '<') {
-            toks.append(.{ .t = .lt });
-            i += 1;
-            continue;
-        }
-        if (c == '>') {
-            if (i + 1 < line.len and line[i + 1] == '>') {
-                toks.append(.{ .t = .gtgt });
-                i += 2;
-            } else {
-                toks.append(.{ .t = .gt });
-                i += 1;
-            }
+        if (syntax.operatorAt(line, i, true)) |op| {
+            toks.append(.{ .op = op });
+            i += op.len;
             continue;
         }
         // accumulate a word; quotes toggle inside and are not stored
@@ -103,7 +124,7 @@ pub fn parseLine(line: []const u8) ParseResult {
                     // path's trailing backslash and the closing quote
                     // ("C:\Program Files\")
                     const escaped = line[i] == '\\' and i + 1 < line.len and line[i + 1] == '"';
-                    if (escaped and (innerOpen or !endsWord(line, i + 2))) {
+                    if (escaped and (innerOpen or !syntax.endsWord(line, i + 2))) {
                         innerOpen = !innerOpen;
                         w.append('"');
                         i += 2;
@@ -130,60 +151,83 @@ pub fn parseLine(line: []const u8) ParseResult {
                 }
                 continue;
             }
-            if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '|' or ch == '<' or ch == '>') break;
+            if (syntax.endsWord(line, i)) break;
             w.append(ch);
             i += 1;
         }
-        if (!closed) {
-            r.ok = false;
-            r.err = "unmatched quote";
-            return r;
-        }
-        toks.append(.{ .t = .word, .text = expandVars(w.slice()) });
+        if (!closed) return .fail("unmatched quote");
+        toks.append(.{ .word = expandVars(w.slice()) });
     }
 
-    // build stages
+    // build the stages of each pipeline
+    var list = ParsedList{};
+    var pipeline = ParseResult{};
+    var how = Join.always;
     var cur = Stage{};
     const slice = toks.slice();
     var ti: usize = 0;
     while (ti < slice.len) : (ti += 1) {
-        const tk = slice[ti];
-        switch (tk.t) {
-            .word => cur.argv.append(tk.text),
-            .pipe => {
-                if (cur.argv.len == 0) {
-                    r.ok = false;
-                    r.err = "unexpected '|'";
-                    return r;
-                }
-                r.stages.append(cur);
-                cur = Stage{};
+        const op = switch (slice[ti]) {
+            .word => |text| {
+                cur.argv.append(text);
+                continue;
             },
-            .lt, .gt, .gtgt => {
-                if (ti + 1 >= slice.len or slice[ti + 1].t != .word) {
-                    r.ok = false;
-                    r.err = "missing file after redirection";
-                    return r;
+            .op => |op| op,
+        };
+        switch (op.op) {
+            .stray => return .fail("'&' is not supported: use '&&' or ';', or put it in quotes"),
+            .pipe, .andIf, .orIf, .then => {
+                if (cur.argv.len == 0) return .fail(switch (op.op) {
+                    .andIf => "unexpected '&&'",
+                    .orIf => "unexpected '||'",
+                    .then => "unexpected ';'",
+                    else => "unexpected '|'",
+                });
+                pipeline.stages.append(cur);
+                cur = .{};
+                if (op.op == .pipe) continue;
+                list.items.append(.{ .join = how, .pipeline = pipeline });
+                pipeline = .{};
+                how = switch (op.op) {
+                    .andIf => .ifOk,
+                    .orIf => .ifFailed,
+                    else => .always,
+                };
+            },
+            .in, .out => {
+                if (op.dup != 0) {
+                    // where that output goes now: "2>&1 >f" leaves the errors
+                    // on the terminal, ">f 2>&1" sends both to the file
+                    const to = if (op.dup == 1) cur.out else cur.err;
+                    if (op.fd == 1) cur.out = to else cur.err = to;
+                    continue;
                 }
-                if (tk.t == .lt) {
-                    cur.inFile = slice[ti + 1].text;
-                } else {
-                    cur.outFile = slice[ti + 1].text;
-                    cur.append = (tk.t == .gtgt);
-                }
+                if (ti + 1 >= slice.len or slice[ti + 1] != .word) return .fail("missing file after redirection");
                 ti += 1;
+                const file = slice[ti].word;
+                if (op.op == .in) {
+                    cur.inFile = file;
+                } else {
+                    cur.files.append(.{ .path = file, .append = op.append });
+                    const to = Fd{ .file = cur.files.len - 1 };
+                    if (op.fd == 1) cur.out = to else cur.err = to;
+                }
             },
         }
     }
     if (cur.argv.len != 0) {
-        r.stages.append(cur);
-    } else if (slice.len != 0 and slice[slice.len - 1].t == .pipe) {
-        // "echo hi |": a pipe into nothing
-        r.ok = false;
-        r.err = "unexpected '|'";
-        return r;
+        pipeline.stages.append(cur);
+    } else if (slice.len != 0 and slice[slice.len - 1] == .op) {
+        // "echo hi |": a pipe into nothing. A ; may end a line.
+        switch (slice[slice.len - 1].op.op) {
+            .pipe => return .fail("unexpected '|'"),
+            .andIf => return .fail("missing command after '&&'"),
+            .orIf => return .fail("missing command after '||'"),
+            else => {},
+        }
     }
-    return r;
+    if (pipeline.stages.len != 0) list.items.append(.{ .join = how, .pipeline = pipeline });
+    return list;
 }
 
 // --- PATH handling -------------------------------------------------------------
@@ -358,12 +402,17 @@ pub fn pathCommandNames() []const []u8 {
 
 // --- process spawning -------------------------------------------------------------
 
+// the name other systems have for NUL, as pasted commands often use it
+fn nullDevice(p: []const u8) []const u8 {
+    return if (std.mem.eql(u8, p, "/dev/null")) "NUL" else p;
+}
+
 fn openReadFile(p: []const u8) win.HANDLE {
-    return win.openReadEx(p, a, true) orelse win.INVALID_HANDLE_VALUE;
+    return win.openReadEx(nullDevice(p), a, true) orelse win.INVALID_HANDLE_VALUE;
 }
 
 fn openWriteFile(p: []const u8, appendMode: bool) win.HANDLE {
-    return win.openWriteEx(p, appendMode, a, true) orelse win.INVALID_HANDLE_VALUE;
+    return win.openWriteEx(nullDevice(p), appendMode, a, true) orelse win.INVALID_HANDLE_VALUE;
 }
 
 pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
@@ -412,7 +461,11 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
         if (i > 0) {
             hIn = prevRead;
             ownIn = true;
-        } else if (s.inFile.len != 0) {
+        }
+        if (s.inFile.len != 0) {
+            // a file takes the place of the pipe
+            if (ownIn) _ = win.CloseHandle(hIn);
+            ownIn = false;
             hIn = openReadFile(s.inFile);
             if (hIn == win.INVALID_HANDLE_VALUE) {
                 errSink.print("zap: cannot open {s}\n", .{s.inFile});
@@ -423,32 +476,38 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
             ownIn = true;
         }
 
-        var nextRead: win.HANDLE = null;
-        var hOut: win.HANDLE = win.stdHandle(win.STD_OUTPUT_HANDLE);
-        var ownOut = false;
-        if (!last) {
-            // not inheritable: win.spawn marks just the ends a child is given.
-            // A writer that also inherited the read end of its own pipe would
-            // never see the pipe break when its reader exits, and would hang.
-            if (win.CreatePipe(&nextRead, &hOut, null, 64 * 1024) == 0) {
-                errSink.print("zap: pipe creation failed\n", .{});
-                if (ownIn) _ = win.CloseHandle(hIn);
-                rc = 127;
-                failed = true;
-                break;
-            }
-            ownOut = true;
-        } else if (s.outFile.len != 0) {
-            hOut = openWriteFile(s.outFile, s.append);
-            if (hOut == win.INVALID_HANDLE_VALUE) {
-                errSink.print("zap: cannot open {s}\n", .{s.outFile});
-                if (ownIn) _ = win.CloseHandle(hIn);
+        // what this stage opens for its output: its files, then the pipe
+        var opened = List(win.HANDLE){};
+        defer if (opened.items.len != 0) a.free(opened.items);
+        for (s.files.slice()) |f| {
+            const h = openWriteFile(f.path, f.append);
+            if (h == win.INVALID_HANDLE_VALUE) {
+                errSink.print("zap: cannot open {s}\n", .{f.path});
                 rc = 1;
                 failed = true;
                 break;
             }
-            ownOut = true;
+            opened.append(h);
         }
+        var nextRead: win.HANDLE = null;
+        var pipe: win.HANDLE = win.stdHandle(win.STD_OUTPUT_HANDLE);
+        if (!failed and !last) {
+            // not inheritable: win.spawn marks just the ends a child is given.
+            // A writer that also inherited the read end of its own pipe would
+            // never see the pipe break when its reader exits, and would hang.
+            if (win.CreatePipe(&nextRead, &pipe, null, 64 * 1024) == 0) {
+                errSink.print("zap: pipe creation failed\n", .{});
+                rc = 127;
+                failed = true;
+            } else opened.append(pipe);
+        }
+        if (failed) {
+            if (ownIn) _ = win.CloseHandle(hIn);
+            closeAll(&opened);
+            break;
+        }
+        const hOut = outputHandle(s.out, pipe, opened.slice());
+        const hErr = outputHandle(s.err, pipe, opened.slice());
 
         if (isBuiltin) {
             // builtins read nothing; whoever feeds them sees a closed pipe
@@ -457,16 +516,17 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
                 // one builtin at a time: earlier ones finish first
                 for (threads.slice()) |t| t.join();
                 threads.len = 0;
-                rc = builtins.runBuiltin(argv, if (ownOut) Sink.fromHandle(hOut) else sink);
-                if (ownOut) _ = win.CloseHandle(hOut);
+                rc = builtins.runBuiltin(argv, if (s.out == .out) sink else Sink.fromHandle(hOut));
+                closeAll(&opened);
                 lastIsBuiltin = true;
                 break;
             }
             // cd and z change the shell itself, so they run here and now,
-            // before the next stage starts; what they print fits in the pipe
-            if (builtins.changesState(argv[0])) {
+            // before the next stage starts; what they print fits in the pipe.
+            // So does a builtin whose output does not go to the pipe at all.
+            if (builtins.changesState(argv[0]) or s.out != .out) {
                 _ = builtins.runBuiltin(argv, Sink.fromHandle(hOut));
-                _ = win.CloseHandle(hOut);
+                closeAll(&opened);
                 prevRead = nextRead;
                 continue;
             }
@@ -474,21 +534,23 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
             // is not running yet: it writes from a thread of its own.
             const t = std.Thread.spawn(.{}, builtinIntoPipe, .{ argv, hOut }) catch {
                 errSink.print("zap: cannot run {s} in a pipeline\n", .{argv[0]});
-                _ = win.CloseHandle(hOut);
+                closeAll(&opened);
                 _ = win.CloseHandle(nextRead);
                 rc = 1;
                 failed = true;
                 break;
             };
+            opened.len -= 1; // the pipe, now the thread's to close
+            closeAll(&opened);
             threads.append(t);
             prevRead = nextRead;
             continue;
         }
 
-        const spawned = win.spawn(exe, argv, hIn, hOut, win.stdHandle(win.STD_ERROR_HANDLE), a);
+        const spawned = win.spawn(exe, argv, hIn, hOut, hErr, a);
         const spawnErr = win.GetLastError();
         if (ownIn) _ = win.CloseHandle(hIn);
-        if (ownOut) _ = win.CloseHandle(hOut);
+        closeAll(&opened);
 
         if (spawned == null) {
             errSink.print("zap: failed to start {s} (error {d})\n", .{ argv[0], spawnErr });
@@ -511,6 +573,19 @@ pub fn runStages(pr: *ParseResult, sink: Sink) i32 {
     }
     for (procs.slice()) |h| _ = win.CloseHandle(h);
     return rc;
+}
+
+fn outputHandle(to: Fd, stdOut: win.HANDLE, files: []const win.HANDLE) win.HANDLE {
+    return switch (to) {
+        .out => stdOut,
+        .err => win.stdHandle(win.STD_ERROR_HANDLE),
+        .file => |i| files[i],
+    };
+}
+
+fn closeAll(handles: *List(win.HANDLE)) void {
+    for (handles.slice()) |h| _ = win.CloseHandle(h);
+    handles.len = 0;
 }
 
 fn builtinIntoPipe(argv: []const []const u8, pipe: win.HANDLE) void {
@@ -545,8 +620,8 @@ fn expectWords(line: []const u8, want: []const []const u8) !void {
 fn expectStage(s: Stage, argv: []const []const u8, inFile: []const u8, outFile: []const u8, append: bool) !void {
     try expectStrings(argv, s.argv.slice());
     try testing.expectEqualStrings(inFile, s.inFile);
-    try testing.expectEqualStrings(outFile, s.outFile);
-    try testing.expectEqual(append, s.append);
+    try testing.expectEqualStrings(outFile, s.outFile());
+    try testing.expectEqual(append, s.appends());
 }
 
 fn expectParseError(line: []const u8, want: []const u8) !void {
@@ -577,7 +652,7 @@ test "parseLine: words are split on spaces, tabs and carriage returns" {
 }
 
 test "parseLine: characters with no meaning to zap stay in the word" {
-    try expectWords("echo a&&b ; c=d (e) ^f !g *.zig ~ #h", &.{ "echo", "a&&b", ";", "c=d", "(e)", "^f", "!g", "*.zig", "~", "#h" });
+    try expectWords("echo a&b c;d -p:X=A;B c=d (e) ^f !g *.zig ~ #h", &.{ "echo", "a&b", "c;d", "-p:X=A;B", "c=d", "(e)", "^f", "!g", "*.zig", "~", "#h" });
     try expectWords("cd C:\\Users\\me", &.{ "cd", "C:\\Users\\me" });
     try expectWords("echo a\\ b", &.{ "echo", "a\\", "b" }); // no backslash escapes outside quotes
     try expectWords("echo h\xc3\xa9llo \xe2\x9c\x93", &.{ "echo", "h\xc3\xa9llo", "\xe2\x9c\x93" });
@@ -695,7 +770,6 @@ test "parseLine: a pipe with no command before it is an error" {
     try expectParseError("| more", "unexpected '|'");
     try expectParseError("|", "unexpected '|'");
     try expectParseError("  | ", "unexpected '|'");
-    try expectParseError("a || b", "unexpected '|'");
     try expectParseError("a | | b", "unexpected '|'");
     // a redirection alone is not a command
     try expectParseError("> out.txt | more", "unexpected '|'");
@@ -709,7 +783,76 @@ test "parseLine: a pipe with no command after it is an error" {
     try expectParseError("a | b | ", "unexpected '|'");
 }
 
+// --- parseList
+
+// a list as "join:command words;..." to compare it with
+fn listText(line: []const u8) []const u8 {
+    const list = parseList(line);
+    if (!list.ok) return list.err;
+    var out = List(u8){};
+    for (list.items.slice()) |item| {
+        out.appendSlice(switch (item.join) {
+            .always => "[",
+            .ifOk => "&[",
+            .ifFailed => "|[",
+        });
+        for (item.pipeline.stages.slice(), 0..) |st, i| {
+            if (i > 0) out.appendSlice(" | ");
+            for (st.argv.slice(), 0..) |w, k| {
+                if (k > 0) out.append(' ');
+                out.appendSlice(w);
+            }
+        }
+        out.append(']');
+    }
+    return out.slice();
+}
+
+test "parseList: commands joined by && || and ;" {
+    try testing.expectEqualStrings("", listText(""));
+    try testing.expectEqualStrings("[a b]", listText("a b"));
+    try testing.expectEqualStrings("[cd app]&[npm run dev]", listText("cd app && npm run dev"));
+    try testing.expectEqualStrings("[a]&[b]|[c][d]", listText("a&&b||c; d"));
+    try testing.expectEqualStrings("[a | b]&[c | d]", listText("a | b && c | d"));
+    try testing.expectEqualStrings("[a]", listText("a ;"));
+    try testing.expectEqualStrings("[echo a && b ; c]", listText("echo 'a && b' \"; c\""));
+    try testing.expectEqualStrings("[C:\\My Dir\\]&[b]", listText("\"C:\\My Dir\\\"&& b"));
+}
+
+test "parseList: a list with a hole in it is an error, and nothing of it runs" {
+    try testing.expectEqualStrings("unexpected '&&'", listText("&& a"));
+    try testing.expectEqualStrings("unexpected '&&'", listText("a && && b"));
+    try testing.expectEqualStrings("unexpected '||'", listText("a | || b"));
+    try testing.expectEqualStrings("unexpected ';'", listText("a ; ; b"));
+    try testing.expectEqualStrings("missing command after '&&'", listText("a &&"));
+    try testing.expectEqualStrings("missing command after '||'", listText("a || "));
+    try testing.expectEqualStrings("unmatched quote", listText("a && echo \"b"));
+    try testing.expect(std.mem.startsWith(u8, listText("npm run dev &"), "'&' is not supported"));
+}
+
 // --- parseLine: redirection
+
+fn expectOutputs(line: []const u8, out: Fd, err: Fd, words: []const []const u8) !void {
+    const pr = parseLine(line);
+    try testing.expect(pr.ok);
+    const st = pr.stages.slice()[0];
+    try testing.expectEqual(out, st.out);
+    try testing.expectEqual(err, st.err);
+    try expectStrings(words, st.argv.slice());
+}
+
+test "parseLine: errors can be sent somewhere too" {
+    try expectOutputs("a 2>e", .out, .{ .file = 0 }, &.{"a"});
+    try expectOutputs("a 2>&1 b", .out, .out, &.{ "a", "b" });
+    try expectOutputs("a >f 2>&1", .{ .file = 0 }, .{ .file = 0 }, &.{"a"});
+    // in the order written: the errors go where the output went by then
+    try expectOutputs("a 2>&1 >f", .{ .file = 0 }, .out, &.{"a"});
+    try expectOutputs("a >f 2>>e", .{ .file = 0 }, .{ .file = 1 }, &.{"a"});
+    try expectOutputs("a >&2", .err, .err, &.{"a"});
+    // a number that is a word of its own is an argument
+    try expectOutputs("a 2 >f", .{ .file = 0 }, .err, &.{ "a", "2" });
+    try testing.expectEqualStrings("missing file after redirection", parseLine("a 2>").err);
+}
 
 test "parseLine: '<' names the input file" {
     var pr = parseLine("sort < in.txt");

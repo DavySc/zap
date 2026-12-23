@@ -298,6 +298,63 @@ pub fn writeFileAtomic(path: []const u8, bytes: []const u8, alloc: std.mem.Alloc
     return ok;
 }
 
+const FILE_APPEND_DATA: DWORD = 4;
+
+// Add to the end of a file, made if need be, in one write: several shells may
+// do it at the same time.
+pub fn appendToFile(path: []const u8, bytes: []const u8, alloc: std.mem.Allocator) bool {
+    const w = utf8ToUtf16Z(path) catch return false;
+    defer alloc.free(w);
+    const h = CreateFileW(w.ptr, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_ALWAYS, 0, null);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    defer _ = CloseHandle(h);
+    var n: DWORD = 0;
+    return WriteFile(h, bytes.ptr, @intCast(bytes.len), &n, null) != 0 and n == bytes.len;
+}
+
+// a file's size in bytes, 0 when it cannot be read
+pub fn fileSize(path: []const u8, alloc: std.mem.Allocator) u64 {
+    const h = openRead(path, alloc) orelse return 0;
+    defer _ = CloseHandle(h);
+    var size: i64 = 0;
+    return if (GetFileSizeEx(h, &size) != 0 and size > 0) @intCast(size) else 0;
+}
+
+extern "kernel32" fn CreateMutexW(attrs: ?*SECURITY_ATTRIBUTES, owned: BOOL, name: [*:0]const u16) HANDLE;
+extern "kernel32" fn ReleaseMutex(h: HANDLE) BOOL;
+const WAIT_ABANDONED: DWORD = 0x80;
+
+// A lock shared by every zap of this user, for a file they all write. null
+// when it cannot be had within `ms`.
+pub const SharedLock = struct {
+    h: HANDLE,
+
+    pub fn take(name: [:0]const u16, ms: DWORD) ?SharedLock {
+        const h = CreateMutexW(null, FALSE, name.ptr);
+        if (h == null) return null;
+        const got = WaitForSingleObject(h, ms);
+        // abandoned: a zap ended while it held the lock. It is ours now.
+        if (got == 0 or got == WAIT_ABANDONED) return .{ .h = h };
+        _ = CloseHandle(h);
+        return null;
+    }
+
+    pub fn release(self: SharedLock) void {
+        _ = ReleaseMutex(self.h);
+        _ = CloseHandle(self.h);
+    }
+};
+
+const SYSTEMTIME = extern struct { year: WORD, month: WORD, weekday: WORD, day: WORD, hour: WORD, minute: WORD, second: WORD, ms: WORD };
+extern "kernel32" fn GetLocalTime(time: *SYSTEMTIME) void;
+
+// "2026-12-22 23:58:24.279"
+pub fn localTimeStamp(alloc: std.mem.Allocator) []u8 {
+    var t: SYSTEMTIME = undefined;
+    GetLocalTime(&t);
+    return std.fmt.allocPrint(alloc, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{ t.year, t.month, t.day, t.hour, t.minute, t.second, t.ms }) catch unreachable;
+}
+
 // the first bytes of a file, into the caller's buffer
 pub fn readFilePrefix(path: []const u8, buf: []u8, alloc: std.mem.Allocator) ?[]u8 {
     const h = openRead(path, alloc) orelse return null;
@@ -537,7 +594,21 @@ pub fn nowUnixSec() i64 {
 // impossible to interrupt. Handler routines are per-process, so children keep
 // the default behaviour and die on Ctrl-C while the shell survives.
 fn swallowCtrlC(ctrl: DWORD) callconv(.c) BOOL {
-    return if (ctrl == CTRL_C_EVENT) TRUE else FALSE;
+    if (ctrl != CTRL_C_EVENT) return FALSE;
+    interrupted.store(true, .monotonic);
+    return TRUE;
+}
+
+// Ctrl-C was pressed while a program ran (typing at the prompt, replxx reads
+// it as a key). Set from the handler's own thread.
+var interrupted = std.atomic.Value(bool).init(false);
+
+pub fn forgetInterrupt() void {
+    interrupted.store(false, .monotonic);
+}
+
+pub fn wasInterrupted() bool {
+    return interrupted.load(.monotonic);
 }
 
 pub fn ignoreCtrlC() void {
@@ -549,7 +620,8 @@ pub fn ignoreCtrlC() void {
 
 // --- UTF-8 <-> UTF-16 (hand-rolled: no std.unicode API churn) ------------------
 
-const List = @import("common.zig").List;
+const common = @import("common.zig");
+const List = common.List;
 
 pub fn utf8ToUtf16Z(s: []const u8) ![:0]u16 {
     var out = List(u16){};
@@ -565,6 +637,7 @@ pub fn utf8ToUtf16Z(s: []const u8) ![:0]u16 {
 
 pub fn utf16ToUtf8(s: []const u16, alloc: std.mem.Allocator) ![]u8 {
     var out = List(u8){};
+    defer if (out.items.len != 0) common.a.free(out.items);
     var i: usize = 0;
     while (i < s.len) {
         var cp: u21 = s[i];

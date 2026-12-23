@@ -7,6 +7,8 @@ const testing = @import("testing/testing.zig");
 test {
     if (!testing.onWindows) _ = @import("testing/fake_win32.zig");
     _ = @import("common.zig");
+    _ = @import("syntax.zig");
+    _ = @import("history.zig");
     _ = @import("win.zig");
     _ = @import("exec.zig");
     _ = @import("builtins.zig");

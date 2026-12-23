@@ -11,6 +11,7 @@ const win = @import("win.zig");
 const exec = @import("exec.zig");
 const builtins = @import("builtins.zig");
 const abbr = @import("abbr.zig");
+const syntax = @import("syntax.zig");
 
 const List = common.List;
 const a = common.a;
@@ -83,7 +84,7 @@ fn wordAt(s: []const u8, start: usize, buf: *[maxWord]u8) ?Word {
             quote = c;
             quoted = true;
             continue;
-        } else if (std.mem.indexOfScalar(u8, " \t\r|<>", c) != null) break;
+        } else if (syntax.endsWord(s, i)) break;
         if (n == buf.len) return null;
         buf[n] = c;
         n += 1;
