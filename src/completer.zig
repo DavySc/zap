@@ -8,6 +8,8 @@ const builtins = @import("builtins.zig");
 const exec = @import("exec.zig");
 const abbr = @import("abbr.zig");
 const syntax = @import("syntax.zig");
+const pathindex = @import("pathindex.zig");
+const tools = @import("tools.zig");
 
 const List = common.List;
 const a = common.a;
@@ -69,13 +71,15 @@ pub const Sys = struct {
     listFolder: *const fn (dir: []const u8, out: *List(Entry)) bool,
     // where a relative `dir` starts from, allocated with `alloc`
     currentDir: *const fn (alloc: std.mem.Allocator) []const u8,
+    // a whole file, allocated with `alloc`; null when it cannot be read
+    readFile: *const fn (path: []const u8, alloc: std.mem.Allocator) ?[]const u8,
 };
 
 // A folder with more entries than this is cut off: listing runs on keystrokes.
 const maxListed: usize = 4096;
 
 fn pathNamesReal() []const []const u8 {
-    return exec.pathCommandNames(); // read from disk once per session
+    return pathindex.names();
 }
 
 fn envNamesReal(alloc: std.mem.Allocator) []const []const u8 {
@@ -107,6 +111,11 @@ fn currentDirReal(alloc: std.mem.Allocator) []const u8 {
     return win.currentDir(alloc);
 }
 
+fn readFileReal(path: []const u8, alloc: std.mem.Allocator) ?[]const u8 {
+    if (@import("builtin").os.tag != .windows) return null;
+    return win.readFileAlloc(path, alloc);
+}
+
 pub const realSys = Sys{
     .builtinNames = builtins.builtinNames,
     .abbrNames = abbr.names,
@@ -114,6 +123,7 @@ pub const realSys = Sys{
     .envNames = envNamesReal,
     .listFolder = listFolderReal,
     .currentDir = currentDirReal,
+    .readFile = readFileReal,
 };
 
 // The last folder listed. Typing a name asks for the same folder on every
@@ -123,9 +133,15 @@ var listedFolder: ?[]u8 = null; // "current folder|folder as asked for"
 var listedExists = false; // there is such a folder
 var lastLine: []u8 = &.{}; // what firstCandidate was last asked about
 
-// Forget the listed folder. Call before each prompt: a command may have
+// Forget what was read from disk. Call before each prompt: a command may have
 // created or removed files, or changed the current folder.
 pub fn newPrompt() void {
+    forgetFolder();
+    project = .{};
+    _ = projectArena.reset(.retain_capacity);
+}
+
+fn forgetFolder() void {
     for (listed.slice()) |e| a.free(e.name);
     listed.len = 0;
     if (listedFolder) |f| a.free(f);
@@ -140,7 +156,7 @@ fn folderEntries(sys: *const Sys, dir: []const u8) []const Entry {
     if (listedFolder) |f| {
         if (std.mem.eql(u8, f, key)) return listed.slice();
     }
-    newPrompt();
+    forgetFolder();
     listedExists = sys.listFolder(dir, &listed);
     listedFolder = a.dupe(u8, key) catch unreachable;
     return listed.slice();
@@ -157,7 +173,9 @@ const Candidate = struct {
     text: []const u8,
     isDir: bool,
     pathCmd: bool = false, // a program on PATH: its name is the same in any case
+    rank: usize = unranked, // among a tool's own words, 0 the most used
 };
+const unranked = std.math.maxInt(usize);
 var found: List(Candidate) = .{};
 var bestTier: u8 = worstTier; // of what is in `found`
 
@@ -176,6 +194,7 @@ fn candidateLess(_: void, x: Candidate, y: Candidate) bool {
     const order = std.ascii.orderIgnoreCase(x.text, y.text);
     if (order != .eq) return order == .lt;
     if (x.pathCmd != y.pathCmd) return y.pathCmd;
+    if (std.mem.eql(u8, x.text, y.text)) return x.rank < y.rank;
     return std.mem.lessThan(u8, x.text, y.text);
 }
 
@@ -270,7 +289,12 @@ fn isNetworkPath(dir: []const u8) bool {
 // What is in the folder `dirPart` names (the current one when empty). The
 // folder part is kept as typed. As in fish, a name that starts with a dot is
 // offered only when the typed name starts with one.
-fn addPaths(sys: *const Sys, dirPart: []const u8, typed: []const u8, foldersOnly: bool) void {
+//
+// `lead` is what comes before the path in the same word ("--project="), and
+// `worst` the worst tier to offer.
+const Paths = struct { lead: []const u8 = "", foldersOnly: bool = false, files: tools.Files = .any, worst: u8 = worstTier };
+
+fn addPaths(sys: *const Sys, dirPart: []const u8, typed: []const u8, opt: Paths) void {
     const dir = if (dirPart.len == 0) "." else expandVars(dirPart);
     if (asYouType and isNetworkPath(dir)) return;
     const wantDot = typed.len != 0 and typed[0] == '.';
@@ -278,16 +302,168 @@ fn addPaths(sys: *const Sys, dirPart: []const u8, typed: []const u8, foldersOnly
     // as in fish, "." and ".." are offered only for exactly that: "cd .."
     // and Tab goes on with "..\"
     if (listedExists and (std.mem.eql(u8, typed, ".") or std.mem.eql(u8, typed, ".."))) {
-        offer(.{ .text = arenaConcat(&.{ dirPart, typed, "\\" }), .isDir = true }, 0);
+        offer(.{ .text = arenaConcat(&.{ opt.lead, dirPart, typed, "\\" }), .isDir = true }, 0);
     }
     for (entries) |e| {
-        if (foldersOnly and !e.isDir) continue;
+        if (!e.isDir and (opt.foldersOnly or !tools.fits(opt.files, e.name))) continue;
         if (!wantDot and e.name.len != 0 and e.name[0] == '.') continue;
         const tier = matchTier(typed, e.name) orelse continue;
-        if (tier > bestTier) continue;
-        const text = arenaConcat(&.{ dirPart, e.name, if (e.isDir) "\\" else "" });
+        if (tier > bestTier or tier > opt.worst) continue;
+        const text = arenaConcat(&.{ opt.lead, dirPart, e.name, if (e.isDir) "\\" else "" });
         offer(.{ .text = text, .isDir = e.isDir }, tier);
     }
+}
+
+// --- a tool's own words (see tools.zig)
+
+// Read from the project around the current folder, once per prompt.
+const Project = struct {
+    scripts: ?[]const []const u8 = null,
+    bins: ?[]const []const u8 = null,
+    branches: ?[]const Branch = null,
+};
+const Branch = struct { name: []const u8, remote: []const u8 = "" }; // remote: "origin/", or "" for a local one
+var project = Project{};
+var projectArena = std.heap.ArenaAllocator.init(a);
+
+// `name` in the current folder or the nearest one above it that has it, and
+// that folder
+const Nearest = struct { dir: []const u8, text: []const u8 };
+
+fn nearest(sys: *const Sys, name: []const u8) ?Nearest {
+    const alloc = projectArena.allocator();
+    var dir = std.mem.trimEnd(u8, sys.currentDir(alloc), "\\/");
+    if (isNetworkPath(dir)) return null; // see addPaths
+    while (dir.len != 0) {
+        const path = std.mem.concat(alloc, u8, &.{ dir, "\\", name }) catch unreachable;
+        if (sys.readFile(path, alloc)) |text| return .{ .dir = dir, .text = text };
+        dir = dir[0 .. std.mem.lastIndexOfAny(u8, dir, "\\/") orelse return null];
+    }
+    return null;
+}
+
+fn projectScripts(sys: *const Sys) []const []const u8 {
+    if (project.scripts == null) {
+        const manifest = nearest(sys, "package.json");
+        project.scripts = if (manifest) |f| tools.scriptNames(projectArena.allocator(), f.text) else &.{};
+    }
+    return project.scripts.?;
+}
+
+fn projectBins(sys: *const Sys) []const []const u8 {
+    if (project.bins) |b| return b;
+    const alloc = projectArena.allocator();
+    var out: std.ArrayList([]const u8) = .empty;
+    if (nearest(sys, "package.json")) |f| {
+        var entries = List(Entry){};
+        _ = sys.listFolder(std.mem.concat(alloc, u8, &.{ f.dir, "\\node_modules\\.bin" }) catch unreachable, &entries);
+        for (entries.slice()) |e| {
+            if (std.ascii.endsWithIgnoreCase(e.name, ".cmd"))
+                out.append(alloc, alloc.dupe(u8, e.name[0 .. e.name.len - 4]) catch unreachable) catch unreachable;
+            a.free(e.name);
+        }
+        if (entries.items.len != 0) a.free(entries.items);
+    }
+    project.bins = out.items;
+    return out.items;
+}
+
+const maxBranches = 4096;
+
+fn projectBranches(sys: *const Sys) []const Branch {
+    if (project.branches) |b| return b;
+    const alloc = projectArena.allocator();
+    var out: std.ArrayList(Branch) = .empty;
+    if (gitFolder(sys)) |dir| {
+        if (sys.readFile(std.mem.concat(alloc, u8, &.{ dir, "\\packed-refs" }) catch unreachable, alloc)) |text| {
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                if (tools.packedRef(line)) |ref| addBranch(&out, ref);
+            }
+        }
+        addLooseRefs(sys, &out, dir, "refs/heads", 0);
+        addLooseRefs(sys, &out, dir, "refs/remotes", 0);
+    }
+    project.branches = out.items;
+    return out.items;
+}
+
+// "refs/heads/x" is a branch, "refs/remotes/origin/x" one of origin's
+fn addBranch(out: *std.ArrayList(Branch), ref: []const u8) void {
+    const heads = "refs/heads/";
+    const remotes = "refs/remotes/";
+    if (out.items.len >= maxBranches) return;
+    const branch: Branch = if (std.mem.startsWith(u8, ref, heads))
+        .{ .name = ref[heads.len..] }
+    else if (std.mem.startsWith(u8, ref, remotes)) blk: {
+        const rest = ref[remotes.len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return;
+        if (std.mem.eql(u8, rest[slash + 1 ..], "HEAD")) return;
+        break :blk .{ .name = rest[slash + 1 ..], .remote = rest[0 .. slash + 1] };
+    } else return;
+    out.append(projectArena.allocator(), branch) catch unreachable;
+}
+
+// a branch that changed since git last packed them is a file, a/b one in a folder a
+fn addLooseRefs(sys: *const Sys, out: *std.ArrayList(Branch), gitDir: []const u8, ref: []const u8, depth: usize) void {
+    if (depth > 8 or out.items.len >= maxBranches) return;
+    const alloc = projectArena.allocator();
+    const path = std.mem.concat(alloc, u8, &.{ gitDir, "\\", ref }) catch unreachable;
+    std.mem.replaceScalar(u8, path, '/', '\\');
+    var entries = List(Entry){};
+    _ = sys.listFolder(path, &entries);
+    for (entries.slice()) |e| {
+        const name = std.mem.concat(alloc, u8, &.{ ref, "/", e.name }) catch unreachable;
+        if (e.isDir) addLooseRefs(sys, out, gitDir, name, depth + 1) else if (!std.mem.endsWith(u8, name, ".lock")) addBranch(out, name);
+        a.free(e.name);
+    }
+    if (entries.items.len != 0) a.free(entries.items);
+}
+
+// The folder that holds the branches. In a worktree .git is a file that names
+// the worktree's own folder, and that one names the shared folder.
+fn gitFolder(sys: *const Sys) ?[]const u8 {
+    const alloc = projectArena.allocator();
+    if (nearest(sys, ".git\\HEAD")) |f| return std.mem.concat(alloc, u8, &.{ f.dir, "\\.git" }) catch unreachable;
+    const pointer = nearest(sys, ".git") orelse return null;
+    const prefix = "gitdir:";
+    if (!std.mem.startsWith(u8, pointer.text, prefix)) return null;
+    const own = under(alloc, pointer.dir, common.trim(pointer.text[prefix.len..]));
+    if (isNetworkPath(own)) return null;
+    const shared = sys.readFile(std.mem.concat(alloc, u8, &.{ own, "\\commondir" }) catch unreachable, alloc) orelse return own;
+    return under(alloc, own, common.trim(shared));
+}
+
+// `path` as seen from `dir`
+fn under(alloc: std.mem.Allocator, dir: []const u8, path: []const u8) []const u8 {
+    const absolute = path.len != 0 and (path[0] == '\\' or path[0] == '/' or (path.len > 1 and path[1] == ':'));
+    return if (absolute) path else std.mem.concat(alloc, u8, &.{ dir, "\\", path }) catch unreachable;
+}
+
+// Listed words must start with what is typed: "st" is on its way to "status",
+// not to "dist".
+fn offerWord(lead: []const u8, typed: []const u8, parts: []const []const u8, rank: usize) void {
+    const text = arenaConcat(parts);
+    const tier = matchTier(typed, text) orelse return;
+    if (tier < worstTier) offer(.{ .text = if (lead.len == 0) text else arenaConcat(&.{ lead, text }), .isDir = false, .rank = rank }, tier);
+}
+
+fn addWanted(sys: *const Sys, w: tools.Want, lead: []const u8, typed: []const u8) void {
+    var rank: usize = 0;
+    if (w.scripts) for (projectScripts(sys)) |name| {
+        offerWord(lead, typed, &.{name}, rank);
+        rank += 1;
+    };
+    for (w.words) |name| {
+        offerWord(lead, typed, &.{name}, rank);
+        rank += 1;
+    }
+    if (w.bins) for (projectBins(sys)) |name| offerWord(lead, typed, &.{name}, unranked);
+    if (w.branches != .none) for (projectBranches(sys)) |b| {
+        // `git switch x` makes x from origin/x
+        const remote = if (w.branches == .checkout) "" else b.remote;
+        offerWord(lead, typed, &.{ remote, b.name }, unranked);
+    };
 }
 
 // --- where in the line the cursor is
@@ -308,9 +484,10 @@ const Spot = struct {
     word: ?Word, // null when the line ends outside a word
     kind: Kind, // of the word, or of the one that would start here
     command: []const u8, // the command an argument belongs to, "" if there is none yet
+    args: []const []const u8 = &.{}, // the words between that command and this one
 };
 
-// `text` and `command` are allocated with `alloc`
+// `text`, `command` and `args` are allocated with `alloc`
 fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
     var word = List(u8){};
     defer if (word.items.len != 0) a.free(word.items);
@@ -320,6 +497,7 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
     var afterRedirect = false; // the next word is the file of a < or >
     var kind: Kind = .command;
     var command: []const u8 = "";
+    var args: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
         const c = line[i];
@@ -329,12 +507,16 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
         }
         const op = syntax.operatorAt(line, i, wordStart == null);
         if (op != null or syntax.isBlank(c)) {
-            if (wordStart != null and kind == .command) command = alloc.dupe(u8, word.slice()) catch unreachable;
+            if (wordStart != null and kind != .target) {
+                const text = alloc.dupe(u8, word.slice()) catch unreachable;
+                if (kind == .command) command = text else args.append(alloc, text) catch unreachable;
+            }
             wordStart = null;
             if (op) |o| {
                 if (o.startsCommand()) {
                     atCommand = true;
                     command = "";
+                    args = .empty;
                 }
                 afterRedirect = o.takesFile();
                 i += o.len - 1;
@@ -356,6 +538,7 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
         .word = null,
         .kind = if (afterRedirect) .target else if (atCommand) .command else .argument,
         .command = command,
+        .args = args.items,
     };
     const first = line[start];
     return .{
@@ -369,6 +552,7 @@ fn scan(alloc: std.mem.Allocator, line: []const u8) Spot {
         },
         .kind = kind,
         .command = command,
+        .args = args.items,
     };
 }
 
@@ -401,10 +585,23 @@ fn collect(sys: *const Sys, line: []const u8) Word {
         // an empty command word would offer every command there is
         if (text.len != 0) addCommands(sys, text);
     } else {
-        const foldersOnly = spot.kind == .argument and
-            (common.ciEql(spot.command, "cd") or common.ciEql(spot.command, "z"));
-        const split = if (std.mem.lastIndexOfAny(u8, text, "/\\")) |sep| sep + 1 else 0;
-        addPaths(sys, text[0..split], text[split..], foldersOnly);
+        // the value of "--project=x" is completed like the word in "--project x"
+        const eq = if (text.len > 1 and text[0] == '-') std.mem.indexOfScalar(u8, text, '=') else null;
+        const lead = if (eq) |at| text[0 .. at + 1] else "";
+        const value = text[lead.len..];
+        var opt = Paths{ .lead = lead };
+        if (spot.kind == .argument) {
+            opt.foldersOnly = common.ciEql(spot.command, "cd") or common.ciEql(spot.command, "z");
+            var args = spot.args;
+            if (eq) |at| args = std.mem.concat(cbArena.allocator(), []const u8, &.{ args, &.{text[0..at]} }) catch unreachable;
+            if (tools.want(spot.command, args, value)) |wanted| {
+                addWanted(sys, wanted, lead, value);
+                opt.files = wanted.files;
+                opt.worst = worstTier - 1;
+            }
+        }
+        const split = if (std.mem.lastIndexOfAny(u8, value, "/\\")) |sep| sep + 1 else 0;
+        if (opt.files != .none) addPaths(sys, value[0..split], value[split..], opt);
     }
     sortAndDedupe();
     return w;
@@ -419,7 +616,7 @@ fn commonPrefixLen(cands: []const Candidate) usize {
 fn firstCandidateWith(sys: *const Sys, line: []const u8) ?[]const u8 {
     // the same word, typed further, sees the same folder; anything else (a
     // new line, a deleted character) looks again
-    if (!std.mem.startsWith(u8, line, lastLine) or lastLine.len == 0) newPrompt();
+    if (!std.mem.startsWith(u8, line, lastLine) or lastLine.len == 0) forgetFolder();
     const copy = a.dupe(u8, line) catch unreachable;
     a.free(lastLine);
     lastLine = copy;
@@ -432,12 +629,21 @@ fn firstCandidateWith(sys: *const Sys, line: []const u8) ?[]const u8 {
     const w = collect(sys, copy);
     const cands = found.slice();
     if (cands.len == 0) return null;
+    if (w.text.len != 0) {
+        // a tool's own word: the most used of those that fit
+        var best = cands[0];
+        for (cands[1..]) |c| {
+            if (c.rank < best.rank) best = c;
+        }
+        if (best.rank != unranked)
+            return arenaConcat(&.{ copy[0..w.start], quotedText(best, setQuote(&.{best}, w.openQuote)) });
+    }
     if (cands.len > 1 and commonPrefixLen(cands) <= w.text.len) return null;
     return arenaConcat(&.{ copy[0..w.start], quotedText(cands[0], setQuote(cands, w.openQuote)) });
 }
 
-// The whole line as it would be after accepting the first candidate, when
-// Tab would not have to ask: there is one candidate, or all of them go on
+// The whole line as it would be after accepting the first candidate, when that
+// is a word a tool is known to take, or when Tab would not have to ask: there is one candidate, or all of them go on
 // the same way from what is typed. For the autosuggestion; the result need
 // not start with `line` (another case, a quote added). Valid until the next
 // call into this file.
@@ -701,6 +907,10 @@ const fakeFolders = [_]FakeFolder{
     .{ .path = ".\\src\\", .entries = &fakeSrc },
     .{ .path = "My Documents\\", .entries = &fakeDocs },
     .{ .path = "empty\\", .entries = &.{} },
+    .{ .path = "C:\\vite\\node_modules\\.bin", .entries = &.{ .{ .name = "vite" }, .{ .name = "vite.cmd" }, .{ .name = "vite.ps1" }, .{ .name = "tsc.cmd" } } },
+    .{ .path = "C:\\vite\\.git\\refs\\heads", .entries = &.{ .{ .name = "main" }, .{ .name = "feature", .isDir = true } } },
+    .{ .path = "C:\\vite\\.git\\refs\\heads\\feature", .entries = &.{.{ .name = "cart" }} },
+    .{ .path = "api\\", .entries = &.{ .{ .name = "Api.csproj" }, .{ .name = "Program.cs" }, .{ .name = "src", .isDir = true } } },
 };
 
 var fakeListings: usize = 0; // how often the stand-in was asked for a folder
@@ -735,6 +945,25 @@ fn fakeCurrentDir(alloc: std.mem.Allocator) []const u8 {
     return fakeDir;
 }
 
+const FakeFile = struct { path: []const u8, text: []const u8 };
+const fakeFiles = [_]FakeFile{
+    .{ .path = "C:\\vite\\package.json", .text = "{\"scripts\":{\"deploy\":\"\",\"dev\":\"vite\",\"lint\":\"\",\"dist:clean\":\"\"}}" },
+    .{ .path = "C:\\vite\\.git\\HEAD", .text = "ref: refs/heads/main\n" },
+    .{ .path = "C:\\vite\\.git\\packed-refs", .text = "# pack-refs\n01ab refs/heads/main\n02ab refs/remotes/origin/HEAD\n03ab refs/remotes/origin/fix/login\n04ab refs/tags/v1\n" },
+    // a worktree of it
+    .{ .path = "C:\\tree\\.git", .text = "gitdir: C:\\vite\\.git\\worktrees\\tree\n" },
+    .{ .path = "C:\\vite\\.git\\worktrees\\tree\\commondir", .text = "../..\n" },
+    .{ .path = "C:\\vite\\.git\\worktrees\\tree\\../..\\packed-refs", .text = "01ab refs/heads/main\n" },
+};
+
+fn fakeReadFile(path: []const u8, alloc: std.mem.Allocator) ?[]const u8 {
+    _ = alloc;
+    for (fakeFiles) |f| {
+        if (std.mem.eql(u8, f.path, path)) return f.text;
+    }
+    return null;
+}
+
 const fakeSys = Sys{
     .builtinNames = builtins.builtinNames,
     .abbrNames = fakeAbbrNames,
@@ -742,6 +971,7 @@ const fakeSys = Sys{
     .envNames = fakeEnvNames,
     .listFolder = fakeListFolder,
     .currentDir = fakeCurrentDir,
+    .readFile = fakeReadFile,
 };
 
 // What Tab offers for `line` on the stand-in machine, quoted as replxx gets
@@ -974,6 +1204,87 @@ test "path: a server named through a variable is not asked while typing either" 
     fakeListings = 0;
     try testing.expect(firstCandidateWith(&fakeSys, "ls %ZAP_TEST_COMPLETER_SHARE%\\x") == null);
     try testing.expectEqual(@as(usize, 0), fakeListings);
+}
+
+// --- the words of a tool
+
+fn inFolder(dir: []const u8) void {
+    fakeDir = dir;
+    newPrompt();
+}
+
+test "tools: npm run offers package.json's scripts, from a folder below it too (was: files)" {
+    inFolder("C:\\vite\\src\\pages");
+    defer inFolder("C:\\work");
+    try expectTab("npm run ", 0, &.{ "deploy", "dev", "dist:clean", "lint" });
+    try expectTab("npm run de", 2, &.{ "deploy", "dev" });
+    try expectTab("cd x && npm.cmd run li", 2, &.{"lint"});
+    // several fit: dev is the one people mean
+    try expectFirst("npm run d", "npm run dev");
+    try expectFirst("npm run dep", "npm run deploy");
+    // not even when a file does fit
+    try expectTab("npm run sr", 2, &.{});
+}
+
+test "tools: without a package.json there are no scripts, and still no files" {
+    try expectTab("npm run ", 0, &.{});
+    try expectTab("npm run s", 1, &.{});
+}
+
+test "tools: a subcommand is not a file with those letters in it (was: git st -> git dist)" {
+    try expectTab("git st", 2, &.{ "stash", "status" });
+    try expectFirst("git s", "git status");
+    try expectFirst("git sta", "git status");
+    try expectFirst("git stas", "git stash");
+    try expectFirst("git ", null);
+    try expectTab("git doc", 3, &.{});
+    try expectFirst("dotnet r", "dotnet run");
+    try expectFirst("claude --c", "claude --continue");
+}
+
+test "tools: files where a tool takes files, but only those that start as typed" {
+    try expectTab("git add s", 1, &.{"src\\"});
+    try expectTab("git add doc", 3, &.{});
+    // other commands keep the match in the middle
+    try expectTab("code doc", 3, &.{ "\"My Documents\\", "\"old-docs.txt\"" });
+}
+
+test "tools: branches, loose and packed, and origin's" {
+    inFolder("C:\\vite");
+    defer inFolder("C:\\work");
+    try expectTab("git switch ", 0, &.{ "feature/cart", "fix/login", "main" });
+    try expectTab("git switch fe", 2, &.{"feature/cart"});
+    try expectTab("git merge o", 1, &.{"origin/fix/login"});
+    try expectFirst("git switch m", "git switch main");
+    inFolder("C:\\tree");
+    try expectTab("git switch ", 0, &.{"main"});
+}
+
+test "tools: dotnet takes project files, after = as well" {
+    try expectTab("dotnet run --project api\\", 4, &.{ "api\\Api.csproj", "api\\src\\" });
+    try expectTab("dotnet build api\\a", 5, &.{"api\\Api.csproj"});
+    try expectTab("dotnet run --project=api\\A", 15, &.{"--project=api\\Api.csproj"});
+    try expectTab("dotnet build --configuration=R", 17, &.{"--configuration=Release"});
+}
+
+test "tools: npx offers what is in node_modules\\.bin" {
+    inFolder("C:\\vite");
+    defer inFolder("C:\\work");
+    try expectTab("npx ", 0, &.{ "tsc", "vite" });
+    try expectFirst("npx v", "npx vite");
+}
+
+test "a value after = is completed for any command" {
+    try expectTab("tool --dir=sr", 8, &.{"--dir=src\\"});
+    try expectTab("tool a=sr", 4, &.{});
+}
+
+test "currentWord: a list starts a new command" {
+    try expectWord("cd app && np", 10, 2, "np", true, 0);
+    try expectWord("a; np", 3, 2, "np", true, 0);
+    try expectWord("a || np", 5, 2, "np", true, 0);
+    try expectWord("a 2>&1 b", 7, 1, "b", false, 0);
+    try expectWord("a -p:X=A;B", 2, 8, "-p:X=A;B", false, 0);
 }
 
 test "currentWord: its text outlives firstCandidate, and firstCandidate's result outlives it" {
@@ -1276,7 +1587,7 @@ fn realPaths(dirPart: []const u8, typed: []const u8, foldersOnly: bool) void {
     newPrompt();
     found.len = 0;
     bestTier = worstTier;
-    addPaths(&realSys, dirPart, typed, foldersOnly);
+    addPaths(&realSys, dirPart, typed, .{ .foldersOnly = foldersOnly });
     sortAndDedupe();
 }
 
@@ -1455,6 +1766,10 @@ test "real: names found on disk are quoted as one set" {
 
 test "real: PATH programs are offered without their extension, once" {
     if (!testing_helpers.onWindows) return error.SkipZigTest;
+    const system = win.envVar("SystemRoot", a) orelse return error.SkipZigTest;
+    const dir = common.concat(&.{ system, "\\System32\\" });
+    pathindex.useForTest(&.{ dir, dir });
+    defer pathindex.useForTest(null);
     _ = collect(&realSys, "cmd");
     var seen: usize = 0;
     for (found.slice()) |c| {

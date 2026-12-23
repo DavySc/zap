@@ -52,8 +52,8 @@ pub const Memo = struct {
 // What one keystroke may spend on new questions. A history full of commands
 // that are gone must not freeze a keystroke: past this the search stops, and
 // the next keystroke carries on from the answers remembered so far. A folder
-// is one look at the disk; a command that is gone is one per PATH folder and
-// extension, hence the price.
+// is one look at the disk; a command that is gone is five when it is named with
+// its folder (a plain name is answered from memory), hence the price.
 pub const maxFreshChecks: usize = 32;
 pub const commandCost: usize = 4;
 const dirCost: usize = 1;
@@ -228,7 +228,7 @@ pub fn newPrompt() void {
 fn canRunNow(name: []const u8) bool {
     // exit is neither a builtin nor a program, but main runs it
     return builtins.isBuiltin(name) or common.ciEql(name, "exit") or
-        abbr.find(name) != null or exec.resolveCommand(name).len != 0;
+        abbr.find(name) != null or exec.isCommand(name);
 }
 
 fn isDirNow(path: []const u8) bool {

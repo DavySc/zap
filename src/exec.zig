@@ -4,6 +4,7 @@ const win = @import("win.zig");
 const common = @import("common.zig");
 const builtins = @import("builtins.zig");
 const syntax = @import("syntax.zig");
+const pathindex = @import("pathindex.zig");
 
 const List = common.List;
 const Sink = common.Sink;
@@ -232,7 +233,7 @@ pub fn parseList(line: []const u8) ParsedList {
 
 // --- PATH handling -------------------------------------------------------------
 
-const kExts = [_][]const u8{ ".com", ".exe", ".bat", ".cmd" };
+const kExts = pathindex.exts;
 
 // the folders of a PATH value, each ending in a backslash; empty entries
 // and the quotes some installers put around an entry are dropped
@@ -296,10 +297,14 @@ pub fn forgetStale() void {
     resolveCache.len = w;
 }
 
+// a name with a folder or drive in it depends on the current folder
+fn isPathName(name: []const u8) bool {
+    return std.mem.indexOfAny(u8, name, "/\\") != null or (name.len > 2 and name[1] == ':');
+}
+
+// The file that runs as `name`, looked for on disk; "" when there is none.
 pub fn resolveCommand(name: []const u8) []const u8 {
-    // a name with a folder or drive in it depends on the current folder
-    const isPath = std.mem.indexOfAny(u8, name, "/\\") != null or
-        (name.len > 2 and name[1] == ':');
+    const isPath = isPathName(name);
 
     for (resolveCache.slice(), 0..) |p, i| {
         if (!std.ascii.eqlIgnoreCase(p.name, name)) continue;
@@ -323,6 +328,7 @@ pub fn resolveCommand(name: []const u8) []const u8 {
                     found = withExt;
                     break;
                 }
+                a.free(withExt);
             }
         }
         if (found.len == 0 and win.fileExists(name, a)) found = name;
@@ -331,13 +337,13 @@ pub fn resolveCommand(name: []const u8) []const u8 {
         // semantics): VS Code's folder holds both `code` (an sh script) and
         // `code.cmd`, and the script must not shadow the runnable one
         for (pathDirs()) |dir| {
-            const base = common.concat(&.{ dir, name });
             for (kExts) |e| {
-                const withExt = common.concat(&.{ base, e });
+                const withExt = common.concat(&.{ dir, name, e });
                 if (win.fileExists(withExt, a)) {
                     found = withExt;
                     break;
                 }
+                a.free(withExt);
             }
             if (found.len != 0) break;
         }
@@ -350,6 +356,7 @@ pub fn resolveCommand(name: []const u8) []const u8 {
                     found = base;
                     break;
                 }
+                a.free(base);
             }
         }
     }
@@ -359,45 +366,25 @@ pub fn resolveCommand(name: []const u8) []const u8 {
     return found;
 }
 
-pub fn pathCommandNames() []const []u8 {
-    const S = struct {
-        var names: List([]u8) = .{};
-        var done = false;
-    };
-    if (!S.done) {
-        S.done = true;
-        for (pathDirs()) |dir| {
-            const pattern = common.concat(&.{ dir, "*" });
-            var it = win.FindIter.open(pattern, a) orelse continue;
-            while (it.next()) |_| {
-                const name = it.name(a);
-                const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse continue;
-                const ext = common.toLower(name[dot..]);
-                var isExe = false;
-                for (kExts) |e| {
-                    if (std.mem.eql(u8, ext, e)) isExe = true;
-                }
-                if (!isExe) continue;
-                S.names.append(a.dupe(u8, name[0..dot]) catch unreachable);
+// Start listing PATH's folders, for isCommand. For a shell someone types at.
+pub fn indexPath() void {
+    pathindex.begin(pathDirs());
+}
+
+// Would `name` run? For what is only typed so far: asked on every keystroke,
+// so a plain name is answered from memory.
+pub fn isCommand(name: []const u8) bool {
+    if (!isPathName(name)) {
+        if (pathindex.has(name)) |yes| {
+            if (yes) return true;
+            // found when it ran, in a folder that is not in the index
+            for (resolveCache.slice()) |p| {
+                if (p.path.len != 0 and std.ascii.eqlIgnoreCase(p.name, name)) return true;
             }
-            it.close();
+            return false;
         }
-        std.mem.sort([]u8, S.names.slice(), {}, struct {
-            fn less(_: void, x: []u8, y: []u8) bool {
-                return std.ascii.lessThanIgnoreCase(x, y);
-            }
-        }.less);
-        // dedupe
-        var w: usize = 0;
-        for (S.names.slice(), 0..) |n, i| {
-            if (i == 0 or !std.ascii.eqlIgnoreCase(n, S.names.slice()[i - 1])) {
-                S.names.slice()[w] = n;
-                w += 1;
-            }
-        }
-        S.names.len = w;
     }
-    return S.names.slice();
+    return resolveCommand(name).len != 0;
 }
 
 // --- process spawning -------------------------------------------------------------

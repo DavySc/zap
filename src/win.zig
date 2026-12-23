@@ -190,6 +190,28 @@ pub fn fileExists(path: []const u8, alloc: std.mem.Allocator) bool {
     return GetFileAttributesW(w.ptr) != INVALID_FILE_ATTRIBUTES;
 }
 
+extern "kernel32" fn GetDriveTypeW(root: [*:0]const u16) DWORD;
+const DRIVE_REMOTE: DWORD = 4;
+
+// When a file was last written to, or a folder last got or lost an entry; 0
+// when it is not there. Only good for comparing.
+pub fn changedAt(path: []const u8, alloc: std.mem.Allocator) u64 {
+    const w = utf8ToUtf16Z(path) catch return 0;
+    defer alloc.free(w);
+    var data: WIN32_FILE_ATTRIBUTE_DATA = undefined;
+    if (GetFileAttributesExW(w.ptr, 0, &data) == 0) return 0;
+    return (@as(u64, data.written.high) << 32) | data.written.low;
+}
+
+pub fn isRemoteDrive(letter: u8) bool {
+    const root = [_:0]u16{ letter, ':', '\\' };
+    return GetDriveTypeW(&root) == DRIVE_REMOTE;
+}
+
+pub fn sleepMs(ms: DWORD) void {
+    Sleep(ms);
+}
+
 pub fn isDirectory(path: []const u8, alloc: std.mem.Allocator) bool {
     const w = utf8ToUtf16Z(path) catch return false;
     defer alloc.free(w);

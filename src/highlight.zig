@@ -40,7 +40,7 @@ pub fn runnable(name: []const u8, asTyped: bool) bool {
     // `exit` is the shell's own, though not in the builtin table
     if (builtins.isBuiltin(name) or common.ciEql(name, "exit")) return true;
     if (asTyped and abbr.find(name) != null) return true;
-    return exec.resolveCommand(name).len != 0;
+    return exec.isCommand(name);
 }
 
 fn onDisk(path: []const u8) bool {
@@ -398,6 +398,15 @@ fn expectCallback(line: [:0]const u8, want: []const c_int) !void {
     callback(line.ptr, &buf, @intCast(want.len), null);
     try testing.expectEqualSlices(c_int, want, buf[0..want.len]);
     try testing.expectEqual(o, buf[want.len]);
+}
+
+test "paint: && || and ; start a new command, a & on its own is an error" {
+    try expectPaint("cd;cd", &.{ E, E, E, E, E }); // one word
+    try expectPaint("cd; cd", &.{ K, K, G, o, K, K });
+    try expectPaint("cd && git", &.{ K, K, o, G, G, o, K, K, K });
+    try expectPaint("cd||cd", &.{ K, K, G, G, K, K });
+    try expectPaint("git &", &.{ K, K, K, o, E });
+    try expectPaint("cd 2>&1", &.{ K, K, o, D, D, D, D });
 }
 
 test "paint: a command that can run is bright blue" {

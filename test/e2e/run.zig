@@ -439,6 +439,19 @@ pub fn main() void {
         s.has("history.txt", "\necho closed-on > closed.txt\n", h.readFile(h.fmt("{s}\\zap\\history.txt", .{appdata})));
     }
 
+    s.begin("typed at a terminal: npm run takes a script from package.json (was: a file)");
+    {
+        h.writeFile(h.fmt("{s}\\bin\\npm.cmd", .{root}), "@echo npm-got %*\r\n");
+        h.makeDir(h.fmt("{s}\\here\\dist", .{work}));
+        h.writeFile(h.fmt("{s}\\here\\package.json", .{work}), "{\"scripts\":{\"deploy\":\"\",\"dev\":\"vite\"}}");
+        const out = h.fmt("{s}\\here\\npm.txt", .{work});
+        var t = h.typeAt(&z, &.{ "cd here", h.key.enter, "npm run dep", h.key.tab, " > npm.txt", h.key.enter });
+        s.truth("zap left when told to", !t.timedOut);
+        s.eq("Tab", "npm-got run deploy \r\n", h.readFile(out));
+        t = h.typeAt(&z, &.{ "cd here", h.key.enter, "npm run d", h.key.right, " > npm.txt", h.key.enter });
+        s.eq("the suggestion", "npm-got run dev \r\n", h.readFile(out));
+    }
+
     s.begin("typed at a terminal: the prompt shows the folder");
     {
         const t = h.typeAt(&z, &.{ "cd alpha", h.key.enter });

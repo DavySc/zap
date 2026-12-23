@@ -165,6 +165,7 @@ fn hasOperator(arg: []const u8) bool {
 }
 
 fn runInteractive() i32 {
+    exec.indexPath(); // on a thread: ready by the time a key is pressed
     const rx = replxx.replxx_init();
     defer replxx.replxx_end(rx);
 
@@ -325,9 +326,9 @@ test "runCommandLine: other lines run and never ask to leave" {
 test "runCommandLine: && || and ; decide what runs" {
     if (!testing_helpers.onWindows) return error.SkipZigTest;
     const cases = .{
-        .{ "exit 3", 3 },                                        .{ "\"%ComSpec%\" /c exit 0 && exit 5", 5 },
-        .{ "\"%ComSpec%\" /c exit 4 && exit 5", 4 },             .{ "\"%ComSpec%\" /c exit 4 || exit 5", 5 },
-        .{ "\"%ComSpec%\" /c exit 0 || exit 5", 0 },             .{ "\"%ComSpec%\" /c exit 4 ; exit 6", 6 },
+        .{ "exit 3", 3 },                                      .{ "\"%ComSpec%\" /c exit 0 && exit 5", 5 },
+        .{ "\"%ComSpec%\" /c exit 4 && exit 5", 4 },           .{ "\"%ComSpec%\" /c exit 4 || exit 5", 5 },
+        .{ "\"%ComSpec%\" /c exit 0 || exit 5", 0 },           .{ "\"%ComSpec%\" /c exit 4 ; exit 6", 6 },
         .{ "\"%ComSpec%\" /c exit 4 && exit 5 || exit 7", 7 }, .{ "\"%ComSpec%\" /c exit 4 && exit 5 ; exit 8", 8 },
     };
     inline for (cases) |c| {
