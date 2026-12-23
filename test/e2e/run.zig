@@ -444,12 +444,12 @@ pub fn main() void {
         h.writeFile(h.fmt("{s}\\bin\\npm.cmd", .{root}), "@echo npm-got %*\r\n");
         h.makeDir(h.fmt("{s}\\here\\dist", .{work}));
         h.writeFile(h.fmt("{s}\\here\\package.json", .{work}), "{\"scripts\":{\"deploy\":\"\",\"dev\":\"vite\"}}");
-        const out = h.fmt("{s}\\here\\npm.txt", .{work});
-        var t = h.typeAt(&z, &.{ "cd here", h.key.enter, "npm run dep", h.key.tab, " > npm.txt", h.key.enter });
+        // the suggestion first: later on the history has a line that fits
+        var t = h.typeAt(&z, &.{ "cd here", h.key.enter, "npm run d", h.key.right, " > dev.txt", h.key.enter });
         s.truth("zap left when told to", !t.timedOut);
-        s.eq("Tab", "npm-got run deploy \r\n", h.readFile(out));
-        t = h.typeAt(&z, &.{ "cd here", h.key.enter, "npm run d", h.key.right, " > npm.txt", h.key.enter });
-        s.eq("the suggestion", "npm-got run dev \r\n", h.readFile(out));
+        s.eq("the suggestion", "npm-got run dev\n", h.readFile(h.fmt("{s}\\here\\dev.txt", .{work})));
+        t = h.typeAt(&z, &.{ "cd here", h.key.enter, "npm run dep", h.key.tab, " > deploy.txt", h.key.enter });
+        s.eq("Tab", "npm-got run deploy\n", h.readFile(h.fmt("{s}\\here\\deploy.txt", .{work})));
     }
 
     s.begin("typed at a terminal: the prompt shows the folder");

@@ -448,6 +448,9 @@ char32_t Replxx::ReplxxImpl::read_char( HINT_ACTION hintAction_ ) {
 	while ( true ) {
 		Terminal::EVENT_TYPE eventType( _terminal.wait_for_input( hintDelay ) );
 		if ( eventType == Terminal::EVENT_TYPE::TIMEOUT ) {
+			// zap: a wait may end early on Windows, and a redraw that is then
+			// skipped as too soon would not be made up for until the next key
+			_lastRefreshTime = 0;
 			refresh_line( _refreshSkipped ? HINT_ACTION::REGENERATE : HINT_ACTION::REPAINT );
 			hintDelay = 0;
 			_refreshSkipped = false;
